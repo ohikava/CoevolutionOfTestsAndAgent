@@ -1,0 +1,13 @@
+[project]
+name = "sql-evolution"
+version = "0.1.0"
+description = "Iterative SQL agent evaluation, optimization, and test generation with pi and OpenRouter"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "langfuse>=5.2.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -1,0 +1,17 @@
+[runtime]
+provider = "openrouter"
+model = "deepseek/deepseek-v4-flash"
+thinking = "off"
+timeout_seconds = 180
+
+[roles.agent]
+prompt = "prompts/agent.md"
+skills = "skills/agent"
+
+[roles.optimizer]
+prompt = "prompts/optimizer.md"
+skills = "skills/optimizer"
+
+[roles.generator]
+prompt = "prompts/generator.md"
+skills = "skills/generator"

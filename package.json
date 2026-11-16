@@ -1,0 +1,11 @@
+{
+  "name": "sql-evolution-harness",
+  "private": true,
+  "scripts": {
+    "pi": "node node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.5.2",
+    "node": "22.23.5"
+  }
+}

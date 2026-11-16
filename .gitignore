@@ -12,3 +12,5 @@ dist/
 /runs/*
 !/runs/.gitkeep
 .DS_Store
+node_modules/
+.pi/runtime/

@@ -1,4 +1,4 @@
-"""Local Pi RPC runner. Each invocation gets a fresh, tool-free session."""
+"""Local Pi RPC runner. Fresh sessions with optional task-scoped SQL tools."""
 
 import argparse
 import asyncio
@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tomllib
 from uuid import uuid4
@@ -15,8 +16,28 @@ ROOT = Path(__file__).resolve().parents[2]
 ROLES = ("agent", "optimizer", "generator")
 
 
-def prepare(role: str, run_dir: Path) -> tuple[list[str], dict[str, str], dict]:
+def sum_usage(messages: list[dict]) -> dict:
+    """Sum provider-reported usage across turns, including nested cost fields."""
+    usage = {}
+    for message in messages:
+        for key, value in message.get("usage", {}).items():
+            if isinstance(value, (int, float)):
+                usage[key] = usage.get(key, 0) + value
+            elif key == "cost" and isinstance(value, dict):
+                costs = usage.setdefault("cost", {})
+                for cost_key, amount in value.items():
+                    if isinstance(amount, (int, float)):
+                        costs[cost_key] = costs.get(cost_key, 0) + amount
+    return usage
+
+
+def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None) -> tuple[list[str], dict[str, str], dict]:
     """Snapshot instructions and build an isolated Pi command."""
+    if sql_context is not None:
+        if role != "agent":
+            raise ValueError("Only the solver role may use SQL tools")
+        from sql_evolution.agent import validate_sql_context
+        validate_sql_context(sql_context)
     config = tomllib.loads((ROOT / ".pi/roles.toml").read_text())
     profile = config["roles"][role]
     runtime = config["runtime"]
@@ -51,16 +72,27 @@ def prepare(role: str, run_dir: Path) -> tuple[list[str], dict[str, str], dict]:
                "--no-approve", "--offline", "--provider", runtime["provider"],
                "--model", runtime["model"], "--thinking", runtime["thinking"],
                "--system-prompt", str(run_dir / "system.md")]
+    if sql_context is not None:
+        (run_dir / "sql-context.json").write_text(json.dumps(sql_context, indent=2))
+        extension = run_dir / "sql-tools.mjs"
+        shutil.copyfile(ROOT / ".pi/sql-tools.mjs", extension)
+        command.remove("--no-tools")
+        command += ["--no-builtin-tools", "--tools", "get_schema,execute_sql,submit_sql",
+                    "--extension", str(extension)]
     version = json.loads((ROOT / "package.json").read_text())["dependencies"]
     manifest = {"role": role, "runtime": runtime, "packages": version,
                 "system_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                 "created_at": datetime.now(timezone.utc).isoformat()}
+    if sql_context is not None:
+        manifest["sql_context"] = sql_context
+        manifest["extension_sha256"] = hashlib.sha256(extension.read_bytes()).hexdigest()
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return command, env, manifest
 
 
 async def run_role(role: str, message: str | None = None, *,
-                   check: bool = False, langfuse: bool = False) -> dict:
+                   check: bool = False, langfuse: bool = False,
+                   sql_context: dict | None = None, run_dir: Path | None = None) -> dict:
     """Run one role or check RPC without making an LLM request.
 
     Input must contain only the data this role is allowed to see. Results,
@@ -73,8 +105,9 @@ async def run_role(role: str, message: str | None = None, *,
     if not check and not os.environ.get("OPENROUTER_API_KEY"):
         raise ValueError("Set OPENROUTER_API_KEY (use uv run --env-file .env)")
     run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{role}-{uuid4().hex[:8]}"
-    run_dir = ROOT / "runs" / run_id
-    command, env, manifest = prepare(role, run_dir)
+    run_dir = (run_dir or ROOT / "runs" / run_id).resolve()
+    command, env, manifest = prepare(role, run_dir, sql_context=sql_context)
+    execution_limits = {"max_turns": sql_context["max_turns"]} if sql_context else {}
     from sql_evolution.tracing import tracing_client
 
     result = {"role": role, "run_id": run_id, "run_dir": str(run_dir),
@@ -83,13 +116,13 @@ async def run_role(role: str, message: str | None = None, *,
         with tracing_client(enabled=langfuse) as client:
             if client is None:
                 result.update(await _execute(command, env, run_dir, message, check,
-                                             manifest["runtime"]["timeout_seconds"]))
+                                             manifest["runtime"]["timeout_seconds"], **execution_limits))
             else:
                 with client.start_as_current_observation(name=f"pi-{role}", as_type="span") as span:
                     span.update(metadata={"run_id": run_id, "role": role,
                                           "system_sha256": manifest["system_sha256"]})
                     result.update(await _execute(command, env, run_dir, message, check,
-                                                 manifest["runtime"]["timeout_seconds"]))
+                                                 manifest["runtime"]["timeout_seconds"], **execution_limits))
                     span.update(metadata={"run_id": run_id, "role": role,
                                           "status": result["status"],
                                           "usage": result.get("usage", {})})
@@ -97,12 +130,28 @@ async def run_role(role: str, message: str | None = None, *,
         result.update(status="error", error=str(exc) or type(exc).__name__)
         raise
     finally:
+        # Preserve reported usage even if a later turn fails or exhausts its budget.
+        events_path = run_dir / "events.jsonl"
+        if events_path.exists():
+            assistant = []
+            turns = tool_calls = 0
+            for line in events_path.read_text().split("\n"):
+                if not line:
+                    continue
+                event = json.loads(line)
+                if event.get("type") == "message_end" and event.get("message", {}).get("role") == "assistant":
+                    assistant.append(event["message"])
+                turns += event.get("type") == "turn_start"
+                tool_calls += event.get("type") == "tool_execution_end"
+            if assistant:
+                result.update(usage=sum_usage(assistant), turns=turns, tool_calls=tool_calls)
         (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
     return result
 
 
 async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
-                   message: str | None, check: bool, timeout: float) -> dict:
+                   message: str | None, check: bool, timeout: float,
+                   *, max_turns: int = 12) -> dict:
     if not check:
         (run_dir / "input.txt").write_text(message)
     with (run_dir / "stderr.log").open("w") as stderr, (run_dir / "events.jsonl").open("w") as events:
@@ -122,6 +171,8 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
             events.flush()
             if record.get("type") == "response" and not record.get("success"):
                 raise RuntimeError(record.get("error", "RPC command failed"))
+            if record.get("type") == "extension_error":
+                raise RuntimeError(record.get("error", "Pi extension failed"))
             return record
 
         try:
@@ -134,11 +185,28 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                         if not state.get("model"):
                             raise RuntimeError("Pi did not resolve the configured model")
                         break
+                if (run_dir / "sql-context.json").exists():
+                    ready = run_dir / "sql-tools-ready.json"
+                    expected = {"get_schema", "execute_sql", "submit_sql"}
+                    if not ready.exists() or set(json.loads(ready.read_text())["tools"]) != expected:
+                        raise RuntimeError("Pi did not activate exactly the task SQL tools")
                 if check:
                     return {"status": "ready", "model": state["model"]["id"]}
                 await send({"id": "prompt", "type": "prompt", "message": message})
-                while (await read()).get("type") != "agent_end":
-                    pass
+                turns = 0
+                tool_calls = 0
+                while True:
+                    event = await read()
+                    if event.get("type") == "turn_start":
+                        turns += 1
+                        if turns > max_turns:
+                            raise RuntimeError(f"Turn budget exhausted ({max_turns})")
+                    if event.get("type") == "tool_execution_end":
+                        tool_calls += 1
+                    if event.get("type") == "agent_settled":
+                        if event.get("aborted"):
+                            raise RuntimeError("Pi run aborted")
+                        break
                 await send({"id": "messages", "type": "get_messages"})
                 while True:
                     event = await read()
@@ -152,10 +220,17 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                 if last.get("stopReason") in ("error", "aborted"):
                     raise RuntimeError(last.get("errorMessage") or last["stopReason"])
                 answer = "\n".join(b["text"] for b in last["content"] if b["type"] == "text")
+                submission = run_dir / "submission.json"
+                if (run_dir / "sql-context.json").exists():
+                    if not submission.exists():
+                        raise RuntimeError("Agent finished without submitting SQL via submit_sql")
+                    answer = json.loads(submission.read_text())["sql"]
                 if not answer.strip():
                     raise RuntimeError("Pi completed without a text answer")
                 (run_dir / "answer.txt").write_text(answer)
-                return {"status": "completed", "answer": answer, "usage": last.get("usage", {})}
+                # Usage is cumulative across every assistant turn, including tool calls.
+                return {"status": "completed", "answer": answer, "usage": sum_usage(assistant),
+                        "turns": turns, "tool_calls": tool_calls}
         finally:
             if process.returncode is None:
                 process.terminate()

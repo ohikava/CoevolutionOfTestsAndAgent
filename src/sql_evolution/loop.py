@@ -1,4 +1,4 @@
-"""One measured development round and paired evaluation on generated candidates."""
+"""One measured development round and evaluation of the updated solver on generated tasks."""
 
 import argparse
 import asyncio
@@ -15,7 +15,7 @@ from uuid import uuid4
 from sql_evolution.agent import run_sample, task_message, validate_sql_context
 from sql_evolution.artifacts import load_version, version_hash
 from sql_evolution.generator import generate
-from sql_evolution.optimizer import optimize, read_jsonl
+from sql_evolution.optimizer import optimize
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA
 
@@ -139,19 +139,11 @@ async def run_cycle(*, output_dir: Path | None = None, batch_dir: Path | None = 
             service_url=service_url, count=count, output_dir=directory / 'generation')
         report['generation'] = generation
         manifest = json.loads((batch_dir / 'manifest.json').read_text())
-        versions = {'parent': load_version(batch_dir / 'agent-version.json'),
-                    'candidate': load_version(directory / 'optimization/candidate.json')}
-        report['synthetic'] = {}
-        for name, version in versions.items():
-            report['synthetic'][name] = await run_synthetic(directory / 'generation',
-                agent_version=version, output_dir=directory / f'synthetic-{name}',
-                data_dir=data_dir, service_url=service_url,
-                max_tool_calls=manifest['max_tool_calls'], max_turns=manifest['max_turns'])
-        before = {r['instance_id']: r for r in read_jsonl(directory / 'synthetic-parent/evaluation.jsonl')}
-        after = read_jsonl(directory / 'synthetic-candidate/evaluation.jsonl')
-        report['synthetic_paired'] = {
-            'fixed': [r['instance_id'] for r in after if before[r['instance_id']]['score'] == 0 and r['score'] == 1],
-            'regressed': [r['instance_id'] for r in after if before[r['instance_id']]['score'] == 1 and r['score'] == 0]}
+        candidate = load_version(directory / 'optimization/candidate.json')
+        report['synthetic'] = {'candidate': await run_synthetic(directory / 'generation',
+            agent_version=candidate, output_dir=directory / 'synthetic-candidate',
+            data_dir=data_dir, service_url=service_url,
+            max_tool_calls=manifest['max_tool_calls'], max_turns=manifest['max_turns'])}
         report['status'] = 'completed_provisional'
         return report
     except BaseException as exc:

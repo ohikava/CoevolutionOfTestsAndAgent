@@ -1,4 +1,4 @@
-"""Paired synthetic scoring preserves rows and keeps references outside solver input."""
+"""Synthetic scoring preserves rows and keeps references outside solver input."""
 import json
 from pathlib import Path
 import sqlite3
@@ -64,3 +64,28 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(report['status'], 'optimization_rejected')
             generator.assert_not_awaited()
             self.assertTrue((root / 'cycle/report.json').exists())
+
+    async def test_cycle_runs_only_updated_solver_on_synthetic_tasks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            batch = root / 'baseline'
+            batch.mkdir()
+            (batch / 'summary.json').write_text(json.dumps({'correct': 0}))
+            (batch / 'manifest.json').write_text(json.dumps({'max_tool_calls': 20, 'max_turns': 12}))
+            candidate = current_version(ROOT)
+            candidate['prompt'] += '\nUpdated solver.'
+            async def accepted(*args, output_dir, **kwargs):
+                output_dir.mkdir()
+                (output_dir / 'candidate.json').write_text(json.dumps(candidate))
+                return {'status': 'accepted'}
+            with patch('sql_evolution.loop.optimize', side_effect=accepted), \
+                 patch('sql_evolution.loop.generate', new_callable=AsyncMock, return_value={'status': 'pending_semantic_review'}), \
+                 patch('sql_evolution.loop.run_synthetic', new_callable=AsyncMock, return_value={'correct': 1}) as synthetic:
+                report = await run_cycle(batch_dir=batch, output_dir=root / 'cycle')
+            synthetic.assert_awaited_once()
+            call = synthetic.await_args
+            self.assertEqual(call.kwargs['agent_version'], candidate)
+            self.assertEqual(call.kwargs['output_dir'], (root / 'cycle/synthetic-candidate').resolve())
+            self.assertEqual(set(report['synthetic']), {'candidate'})
+            self.assertNotIn('synthetic_paired', report)
+            self.assertFalse((root / 'cycle/synthetic-parent').exists())

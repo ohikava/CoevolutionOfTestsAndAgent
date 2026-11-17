@@ -2,9 +2,62 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 
 from langfuse import Langfuse, LangfuseSpan, propagate_attributes
+
+session_id = ContextVar("langfuse_session_id", default=None)
+
+
+class PiObservations:
+    """Translate RPC lifecycle events without uploading model or tool content."""
+
+    def __init__(self, client, model):
+        self.client = client
+        self.model = model
+        self.generation = None
+        self.tools = {}
+
+    def __call__(self, event):
+        kind = event.get("type")
+        if kind == "turn_start" and self.generation is None:
+            self.generation = self.client.start_observation(
+                name="llm-turn", as_type="generation", model=self.model)
+        elif kind == "message_end" and event.get("message", {}).get("role") == "assistant":
+            message = event["message"]
+            if self.generation is None:
+                self.generation = self.client.start_observation(
+                    name="llm-turn", as_type="generation", model=self.model)
+            usage = message.get("usage", {})
+            tokens = {target: usage[source] for source, target in (
+                ("input", "input"), ("output", "output"),
+                ("cacheRead", "cache_read_input_tokens"),
+                ("cacheWrite", "cache_write_input_tokens")) if source in usage}
+            costs = {key: value for key, value in usage.get("cost", {}).items()
+                     if isinstance(value, (int, float))}
+            self.generation.update(usage_details=tokens, cost_details=costs,
+                metadata={"stop_reason": message.get("stopReason")},
+                level="ERROR" if message.get("stopReason") in ("error", "aborted") else "DEFAULT")
+            self.generation.end()
+            self.generation = None
+        elif kind == "tool_execution_start":
+            self.tools[event["toolCallId"]] = self.client.start_observation(
+                name=event["toolName"], as_type="tool")
+        elif kind == "tool_execution_end":
+            tool = self.tools.pop(event["toolCallId"], None)
+            if tool is not None:
+                tool.update(metadata={"is_error": bool(event.get("isError"))},
+                            level="ERROR" if event.get("isError") else "DEFAULT")
+                tool.end()
+
+    def close(self):
+        for observation in [self.generation, *self.tools.values()]:
+            if observation is not None:
+                observation.update(level="ERROR", status_message="Execution interrupted")
+                observation.end()
+        self.generation = None
+        self.tools.clear()
 
 
 @contextmanager

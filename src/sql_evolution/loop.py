@@ -18,6 +18,7 @@ from sql_evolution.generator import generate
 from sql_evolution.optimizer import optimize
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA
+from sql_evolution.tracing import session_id
 
 SYNTHETIC_METRIC = "synthetic-whole-row-multiset-v1"
 
@@ -33,7 +34,8 @@ def compare_rows(pred: dict, gold: dict) -> bool:
 async def run_synthetic(generation_dir: Path, *, agent_version: dict,
                         output_dir: Path, data_dir: Path = DEFAULT_DATA,
                         service_url: str = 'http://127.0.0.1:8000',
-                        max_tool_calls: int = 20, max_turns: int = 12) -> dict:
+                        max_tool_calls: int = 20, max_turns: int = 12,
+                        langfuse: bool = False) -> dict:
     """Provisional scoring; only tasks, never reference metadata, enter solver context."""
     tasks = json.loads((generation_dir / 'tasks.json').read_text())
     references = json.loads((generation_dir / 'references.json').read_text())
@@ -81,7 +83,7 @@ async def run_synthetic(generation_dir: Path, *, agent_version: dict,
             try:
                 result = await run_role('agent', message, run_dir=directory,
                     sql_context={'db': task['db'], 'url': service_url, 'max_tool_calls': max_tool_calls, 'max_turns': max_turns},
-                    agent_version=agent_version)
+                    agent_version=agent_version, langfuse=langfuse)
                 record.update(usage=result.get('usage', {}), turns=result.get('turns'), tool_calls=result.get('tool_calls'))
             except (ValueError, RuntimeError, OSError, TimeoutError) as exc:
                 result_path = directory / 'result.json'
@@ -115,41 +117,44 @@ async def run_synthetic(generation_dir: Path, *, agent_version: dict,
 
 async def run_cycle(*, output_dir: Path | None = None, batch_dir: Path | None = None,
                     data_dir: Path = DEFAULT_DATA, service_url: str = 'http://127.0.0.1:8000',
-                    limit: int = 5, seed: int = 42, count: int = 3) -> dict:
+                    limit: int = 5, seed: int = 42, count: int = 3,
+                    langfuse: bool = False) -> dict:
     directory = (output_dir or ROOT / 'runs' / f'{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-cycle-{uuid4().hex[:8]}').resolve()
     directory.mkdir(parents=True, exist_ok=False)
     report = {'run_dir': str(directory), 'status': 'running', 'seed': seed, 'synthetic_count': count}
     started = time.monotonic()
+    session_token = session_id.set(directory.name)
     try:
         if batch_dir is None:
             baseline = await run_sample(data_dir=data_dir, service_url=service_url, limit=limit,
-                                        seed=seed, output_dir=directory / 'baseline')
+                                        seed=seed, output_dir=directory / 'baseline', langfuse=langfuse)
             batch_dir = Path(baseline['batch_dir'])
         else:
             batch_dir = batch_dir.resolve()
             baseline = json.loads((batch_dir / 'summary.json').read_text())
         report['baseline'] = baseline
         optimization = await optimize(batch_dir, data_dir=data_dir, service_url=service_url,
-                                      output_dir=directory / 'optimization')
+                                      output_dir=directory / 'optimization', langfuse=langfuse)
         report['optimization'] = optimization
         if optimization['status'] != 'accepted':
             report['status'] = 'optimization_' + optimization['status']
             return report
         generation = await generate(directory / 'optimization', data_dir=data_dir,
-            service_url=service_url, count=count, output_dir=directory / 'generation')
+            service_url=service_url, count=count, output_dir=directory / 'generation', langfuse=langfuse)
         report['generation'] = generation
         manifest = json.loads((batch_dir / 'manifest.json').read_text())
         candidate = load_version(directory / 'optimization/candidate.json')
         report['synthetic'] = {'candidate': await run_synthetic(directory / 'generation',
             agent_version=candidate, output_dir=directory / 'synthetic-candidate',
             data_dir=data_dir, service_url=service_url,
-            max_tool_calls=manifest['max_tool_calls'], max_turns=manifest['max_turns'])}
+            max_tool_calls=manifest['max_tool_calls'], max_turns=manifest['max_turns'], langfuse=langfuse)}
         report['status'] = 'completed_provisional'
         return report
     except BaseException as exc:
         report.update(status='error', error=str(exc) or type(exc).__name__)
         raise
     finally:
+        session_id.reset(session_token)
         report['elapsed_seconds'] = round(time.monotonic() - started, 2)
         (directory / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
 
@@ -163,6 +168,7 @@ def main():
     parser.add_argument('--limit', type=int, default=5)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--count', type=int, default=3)
+    parser.add_argument('--langfuse', action='store_true')
     args = parser.parse_args()
     try:
         print(json.dumps(asyncio.run(run_cycle(**vars(args))), ensure_ascii=False, indent=2))

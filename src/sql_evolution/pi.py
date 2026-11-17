@@ -159,7 +159,8 @@ async def run_role(role: str, message: str | None = None, *,
         execution_limits = {"max_turns": optimizer_context["max_turns"]}
     if generator_context:
         execution_limits = {"max_turns": generator_context["max_turns"]}
-    from sql_evolution.tracing import tracing_client
+    from langfuse import propagate_attributes
+    from sql_evolution.tracing import PiObservations, session_id, tracing_client
 
     result = {"role": role, "run_id": run_id, "run_dir": str(run_dir),
               "status": "running"}
@@ -169,40 +170,58 @@ async def run_role(role: str, message: str | None = None, *,
                 result.update(await _execute(command, env, run_dir, message, check,
                                              manifest["runtime"]["timeout_seconds"], **execution_limits))
             else:
-                with client.start_as_current_observation(name=f"pi-{role}", as_type="span") as span:
-                    span.update(metadata={"run_id": run_id, "role": role,
-                                          "system_sha256": manifest["system_sha256"]})
-                    result.update(await _execute(command, env, run_dir, message, check,
-                                                 manifest["runtime"]["timeout_seconds"], **execution_limits))
-                    span.update(metadata={"run_id": run_id, "role": role,
-                                          "status": result["status"],
-                                          "usage": result.get("usage", {})})
+                with propagate_attributes(session_id=session_id.get() or run_dir.parent.name,
+                                          tags=["sql-evolution", role]):
+                    with client.start_as_current_observation(name=f"pi-{role}", as_type="agent") as span:
+                        result.update(trace_id=span.trace_id, observation_id=span.id)
+                        observations = PiObservations(client, manifest["runtime"]["model"])
+                        try:
+                            result.update(await _execute(command, env, run_dir, message, check,
+                                manifest["runtime"]["timeout_seconds"], on_event=observations,
+                                **execution_limits))
+                        except BaseException as exc:
+                            result.update(status="error", error=str(exc) or type(exc).__name__)
+                            span.update(level="ERROR", status_message=type(exc).__name__)
+                            raise
+                        finally:
+                            observations.close()
+                            _recover_usage(run_dir, result)
+                            span.update(metadata={"run_id": run_id, "role": role,
+                                "system_sha256": manifest["system_sha256"],
+                                "agent_version_sha256": manifest.get("agent_version_sha256"),
+                                "status": result["status"], "usage": result.get("usage", {}),
+                                "turns": result.get("turns"), "tool_calls": result.get("tool_calls")})
     except BaseException as exc:
         result.update(status="error", error=str(exc) or type(exc).__name__)
         raise
     finally:
         # Preserve reported usage even if a later turn fails or exhausts its budget.
-        events_path = run_dir / "events.jsonl"
-        if events_path.exists():
-            assistant = []
-            turns = tool_calls = 0
-            for line in events_path.read_text().split("\n"):
-                if not line:
-                    continue
-                event = json.loads(line)
-                if event.get("type") == "message_end" and event.get("message", {}).get("role") == "assistant":
-                    assistant.append(event["message"])
-                turns += event.get("type") == "turn_start"
-                tool_calls += event.get("type") == "tool_execution_end"
-            if assistant:
-                result.update(usage=sum_usage(assistant), turns=turns, tool_calls=tool_calls)
+        _recover_usage(run_dir, result)
         (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
     return result
 
 
+def _recover_usage(run_dir: Path, result: dict) -> None:
+    events_path = run_dir / "events.jsonl"
+    if not events_path.exists():
+        return
+    assistant = []
+    turns = tool_calls = 0
+    for line in events_path.read_text().split("\n"):
+        if not line:
+            continue
+        event = json.loads(line)
+        if event.get("type") == "message_end" and event.get("message", {}).get("role") == "assistant":
+            assistant.append(event["message"])
+        turns += event.get("type") == "turn_start"
+        tool_calls += event.get("type") == "tool_execution_end"
+    if assistant:
+        result.update(usage=sum_usage(assistant), turns=turns, tool_calls=tool_calls)
+
+
 async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                    message: str | None, check: bool, timeout: float,
-                   *, max_turns: int = 12) -> dict:
+                   *, max_turns: int = 12, on_event=None) -> dict:
     if not check:
         (run_dir / "input.txt").write_text(message)
     with (run_dir / "stderr.log").open("w") as stderr, (run_dir / "events.jsonl").open("w") as events:
@@ -220,6 +239,8 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
             record = json.loads(line)
             events.write(json.dumps(record, ensure_ascii=False) + "\n")
             events.flush()
+            if on_event is not None:
+                on_event(record)
             if record.get("type") == "response" and not record.get("success"):
                 raise RuntimeError(record.get("error", "RPC command failed"))
             if record.get("type") == "extension_error":

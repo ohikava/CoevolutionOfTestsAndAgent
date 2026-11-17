@@ -75,16 +75,23 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             candidate = current_version(ROOT)
             candidate['prompt'] += '\nUpdated solver.'
             async def accepted(*args, output_dir, **kwargs):
+                self.assertTrue(kwargs['langfuse'])
+                from sql_evolution.tracing import session_id
+                self.assertEqual(session_id.get(), 'cycle')
                 output_dir.mkdir()
                 (output_dir / 'candidate.json').write_text(json.dumps(candidate))
                 return {'status': 'accepted'}
             with patch('sql_evolution.loop.optimize', side_effect=accepted), \
-                 patch('sql_evolution.loop.generate', new_callable=AsyncMock, return_value={'status': 'pending_semantic_review'}), \
+                 patch('sql_evolution.loop.generate', new_callable=AsyncMock, return_value={'status': 'pending_semantic_review'}) as generator, \
                  patch('sql_evolution.loop.run_synthetic', new_callable=AsyncMock, return_value={'correct': 1}) as synthetic:
-                report = await run_cycle(batch_dir=batch, output_dir=root / 'cycle')
+                report = await run_cycle(batch_dir=batch, output_dir=root / 'cycle', langfuse=True)
+            self.assertTrue(generator.await_args.kwargs['langfuse'])
+            from sql_evolution.tracing import session_id
+            self.assertIsNone(session_id.get())
             synthetic.assert_awaited_once()
             call = synthetic.await_args
             self.assertEqual(call.kwargs['agent_version'], candidate)
+            self.assertTrue(call.kwargs['langfuse'])
             self.assertEqual(call.kwargs['output_dir'], (root / 'cycle/synthetic-candidate').resolve())
             self.assertEqual(set(report['synthetic']), {'candidate'})
             self.assertNotIn('synthetic_paired', report)

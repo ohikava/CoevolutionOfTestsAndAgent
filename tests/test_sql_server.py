@@ -86,6 +86,8 @@ class SQLServerTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         directory = Path(self.temp.name) / 'extension'
         directory.mkdir()
+        from sql_evolution.artifacts import current_version
+        (directory / 'agent-version.json').write_text(json.dumps(current_version(root)))
         (directory / 'sql-context.json').write_text(json.dumps({
             'db': 'demo', 'url': self.url, 'max_tool_calls': 4, 'max_turns': 12}))
         script = '''

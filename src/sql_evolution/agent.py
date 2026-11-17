@@ -67,7 +67,9 @@ async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http:
                      limit: int | None = 5, ids: list[str] | None = None, seed: int = 42,
                      max_tool_calls: int = 20, max_turns: int = 12,
                      dry_run: bool = False, langfuse: bool = False,
-                     output_dir: Path | None = None) -> dict:
+                     output_dir: Path | None = None, agent_version: dict | None = None) -> dict:
+    from sql_evolution.artifacts import current_version, validate_version, version_hash
+    agent_version = validate_version(agent_version) if agent_version is not None else current_version(ROOT)
     data_dir = data_dir.resolve()
     tasks = select_tasks(data_dir, limit=limit, ids=ids, seed=seed)
     contexts = [{"db": t["db"], "url": service_url.rstrip("/"),
@@ -101,8 +103,10 @@ async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http:
                 "dataset_sha256": hashlib.sha256((data_dir / "spider2-lite.jsonl").read_bytes()).hexdigest(),
                 "sql_service": service_url, "max_tool_calls": max_tool_calls,
                 "max_turns": max_turns, "dry_run": dry_run,
+                "agent_version_sha256": version_hash(agent_version),
                 "created_at": datetime.now(timezone.utc).isoformat()}
     (batch_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    (batch_dir / "agent-version.json").write_text(json.dumps(agent_version, ensure_ascii=False, indent=2))
     (batch_dir / "tasks.json").write_text(json.dumps(tasks, ensure_ascii=False, indent=2))
     results = []
     summary = {"batch_dir": str(batch_dir), "selected": len(tasks), "dry_run": dry_run}
@@ -120,7 +124,7 @@ async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http:
             else:
                 try:
                     result = await run_role("agent", message, sql_context=context,
-                                            run_dir=task_dir, langfuse=langfuse)
+                                            run_dir=task_dir, langfuse=langfuse, agent_version=agent_version)
                     record.update(result)
                     (batch_dir / "submissions" / f"{task_id}.sql").write_text(result["answer"] + "\n")
                 except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
@@ -165,13 +169,16 @@ def main():
     parser.add_argument("--max-tool-calls", type=int, default=20)
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--agent-version", type=Path, help="Text-only solver version JSON")
     parser.add_argument("--langfuse", action="store_true")
     args = parser.parse_args()
     try:
+        from sql_evolution.artifacts import load_version
         result = asyncio.run(run_sample(data_dir=args.data_dir, service_url=args.service_url,
             limit=None if args.all else (args.limit if args.limit is not None else 5),
             ids=args.ids, seed=args.seed, max_tool_calls=args.max_tool_calls,
-            max_turns=args.max_turns, dry_run=args.dry_run, langfuse=args.langfuse))
+            max_turns=args.max_turns, dry_run=args.dry_run, langfuse=args.langfuse,
+            agent_version=load_version(args.agent_version) if args.agent_version else None))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result["statuses"].get("error") or (not args.dry_run and not result["correctness_evaluated"]):
             sys.exit(1)

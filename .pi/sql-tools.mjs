@@ -6,6 +6,7 @@ import { Type } from "typebox";
 export default function (pi) {
   const dir = process.cwd();
   const config = JSON.parse(readFileSync(join(dir, "sql-context.json"), "utf8"));
+  const version = JSON.parse(readFileSync(join(dir, "agent-version.json"), "utf8"));
   let calls = 0;
   let turns = 0;
   let submitted = false;
@@ -82,13 +83,13 @@ export default function (pi) {
 
   pi.registerTool({
     name: "get_schema", label: "Database schema",
-    description: "Read table/view DDL for this task's assigned SQLite database.",
+    description: version.tool_descriptions.get_schema,
     parameters: Type.Object({}, { additionalProperties: false }),
     execute: (_id, params, signal) => call("get_schema", params, signal),
   });
   pi.registerTool({
     name: "execute_sql", label: "Execute SQL",
-    description: "Test a read-only SQL query on the assigned database. Returns columns, rows and truncation status; errors can be corrected with another call.",
+    description: version.tool_descriptions.execute_sql,
     parameters: Type.Object({
       sql: Type.String({ minLength: 1, maxLength: 60000 }),
       max_rows: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
@@ -97,7 +98,7 @@ export default function (pi) {
   });
   pi.registerTool({
     name: "submit_sql", label: "Submit final SQL",
-    description: "Submit the final SQL solution and finish. Tests execution before saving. On SQL error, revise and retry. Success confirms executability, not answer correctness.",
+    description: version.tool_descriptions.submit_sql,
     parameters: Type.Object({ sql: Type.String({ minLength: 1, maxLength: 60000 }) },
       { additionalProperties: false }),
     execute: (_id, params, signal) => call("submit_sql", params, signal),

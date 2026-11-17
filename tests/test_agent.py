@@ -64,7 +64,7 @@ class SampleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.root / 'dry/tasks.json').is_file())
 
     async def test_one_failed_task_does_not_skip_remaining_tasks(self):
-        async def execute(role, message, *, sql_context, run_dir, langfuse):
+        async def execute(role, message, *, sql_context, run_dir, langfuse, agent_version):
             self.assertEqual(role, 'agent')
             self.assertEqual(sql_context['db'], 'demo')
             run_dir.mkdir()

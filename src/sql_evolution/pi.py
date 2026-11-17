@@ -31,13 +31,18 @@ def sum_usage(messages: list[dict]) -> dict:
     return usage
 
 
-def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None) -> tuple[list[str], dict[str, str], dict]:
+def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
+            agent_version: dict | None = None, optimizer_context: dict | None = None) -> tuple[list[str], dict[str, str], dict]:
     """Snapshot instructions and build an isolated Pi command."""
     if sql_context is not None:
         if role != "agent":
             raise ValueError("Only the solver role may use SQL tools")
         from sql_evolution.agent import validate_sql_context
         validate_sql_context(sql_context)
+    if agent_version is not None and role != "agent":
+        raise ValueError("Only the solver may load an agent version")
+    if optimizer_context is not None and (role != "optimizer" or sql_context is not None):
+        raise ValueError("Optimizer tools are exclusive to the optimizer")
     config = tomllib.loads((ROOT / ".pi/roles.toml").read_text())
     profile = config["roles"][role]
     runtime = config["runtime"]
@@ -54,6 +59,14 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None) -> tup
         relative = str(skill.relative_to(ROOT))
         skills[relative] = skill.read_text()
         prompt += f"\n\n# Skill: {relative}\n{skills[relative]}"
+    if role == "agent":
+        from sql_evolution.artifacts import current_version, validate_version
+        version = validate_version(agent_version) if agent_version is not None else current_version(ROOT)
+        skills = version["skills"]
+        prompt = version["prompt"]
+        for name, content in sorted(skills.items()):
+            prompt += f"\n\n# Skill: {name}\n{content}"
+        (run_dir / "agent-version.json").write_text(json.dumps(version, ensure_ascii=False, indent=2))
     (run_dir / "system.md").write_text(prompt)
     (run_dir / "skills.json").write_text(json.dumps(skills, ensure_ascii=False, indent=2))
     agent_dir = run_dir / "pi-agent"
@@ -79,10 +92,26 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None) -> tup
         command.remove("--no-tools")
         command += ["--no-builtin-tools", "--tools", "get_schema,execute_sql,submit_sql",
                     "--extension", str(extension)]
+    if optimizer_context is not None:
+        from sql_evolution.optimizer import validate_context
+        validate_context(optimizer_context)
+        (run_dir / "optimizer-context.json").write_text(json.dumps(optimizer_context, ensure_ascii=False))
+        (run_dir / "candidate.json").write_text(json.dumps(optimizer_context["version"], ensure_ascii=False, indent=2))
+        extension = run_dir / "optimizer-tools.mjs"
+        shutil.copyfile(ROOT / ".pi/optimizer-tools.mjs", extension)
+        command.remove("--no-tools")
+        command += ["--no-builtin-tools", "--tools",
+                    "read_case,update_prompt,upsert_skill,delete_skill,update_tool_description,finish_optimization",
+                    "--extension", str(extension)]
     version = json.loads((ROOT / "package.json").read_text())["dependencies"]
     manifest = {"role": role, "runtime": runtime, "packages": version,
                 "system_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                 "created_at": datetime.now(timezone.utc).isoformat()}
+    if optimizer_context is not None:
+        manifest["extension_sha256"] = hashlib.sha256(extension.read_bytes()).hexdigest()
+    if role == "agent":
+        from sql_evolution.artifacts import version_hash
+        manifest["agent_version_sha256"] = version_hash(json.loads((run_dir / "agent-version.json").read_text()))
     if sql_context is not None:
         manifest["sql_context"] = sql_context
         manifest["extension_sha256"] = hashlib.sha256(extension.read_bytes()).hexdigest()
@@ -92,7 +121,8 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None) -> tup
 
 async def run_role(role: str, message: str | None = None, *,
                    check: bool = False, langfuse: bool = False,
-                   sql_context: dict | None = None, run_dir: Path | None = None) -> dict:
+                   sql_context: dict | None = None, run_dir: Path | None = None,
+                   agent_version: dict | None = None, optimizer_context: dict | None = None) -> dict:
     """Run one role or check RPC without making an LLM request.
 
     Input must contain only the data this role is allowed to see. Results,
@@ -106,8 +136,11 @@ async def run_role(role: str, message: str | None = None, *,
         raise ValueError("Set OPENROUTER_API_KEY (use uv run --env-file .env)")
     run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{role}-{uuid4().hex[:8]}"
     run_dir = (run_dir or ROOT / "runs" / run_id).resolve()
-    command, env, manifest = prepare(role, run_dir, sql_context=sql_context)
+    command, env, manifest = prepare(role, run_dir, sql_context=sql_context,
+                                     agent_version=agent_version, optimizer_context=optimizer_context)
     execution_limits = {"max_turns": sql_context["max_turns"]} if sql_context else {}
+    if optimizer_context:
+        execution_limits = {"max_turns": optimizer_context["max_turns"]}
     from sql_evolution.tracing import tracing_client
 
     result = {"role": role, "run_id": run_id, "run_dir": str(run_dir),
@@ -190,6 +223,12 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                     expected = {"get_schema", "execute_sql", "submit_sql"}
                     if not ready.exists() or set(json.loads(ready.read_text())["tools"]) != expected:
                         raise RuntimeError("Pi did not activate exactly the task SQL tools")
+                if (run_dir / "optimizer-context.json").exists():
+                    ready = run_dir / "optimizer-tools-ready.json"
+                    expected = {"read_case", "update_prompt", "upsert_skill", "delete_skill",
+                                "update_tool_description", "finish_optimization"}
+                    if not ready.exists() or set(json.loads(ready.read_text())["tools"]) != expected:
+                        raise RuntimeError("Pi did not activate exactly the optimizer tools")
                 if check:
                     return {"status": "ready", "model": state["model"]["id"]}
                 await send({"id": "prompt", "type": "prompt", "message": message})
@@ -225,6 +264,13 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                     if not submission.exists():
                         raise RuntimeError("Agent finished without submitting SQL via submit_sql")
                     answer = json.loads(submission.read_text())["sql"]
+                if (run_dir / "optimizer-context.json").exists():
+                    from sql_evolution.artifacts import load_version
+                    load_version(run_dir / "candidate.json")
+                    completion = run_dir / "optimization.json"
+                    if not completion.exists():
+                        raise RuntimeError("Optimizer finished without finish_optimization")
+                    answer = completion.read_text()
                 if not answer.strip():
                     raise RuntimeError("Pi completed without a text answer")
                 (run_dir / "answer.txt").write_text(answer)

@@ -45,7 +45,7 @@ class OptimizerTests(unittest.IsolatedAsyncioTestCase):
                                     optimizer_context=self.context())
             self.assertEqual(result["status"], "ready")
             ready = json.loads((Path(temp) / "run/optimizer-tools-ready.json").read_text())
-            self.assertEqual(len(ready["tools"]), 6)
+            self.assertEqual(len(ready["tools"]), 7)
             with self.assertRaises(ValueError):
                 prepare("generator", Path(temp) / "bad", optimizer_context=self.context())
 
@@ -86,6 +86,36 @@ console.log(JSON.stringify({badSkill, badTool, empty, page, invalidEvidence, fin
             self.assertEqual(output['candidate']['prompt'], 'General SQL procedure')
             self.assertEqual(output['candidate']['skills']['joins'], '# Check join cardinality')
             validate_version(output['candidate'])
+
+    async def test_unicode_tool_result_pagination_and_train_allowlist(self):
+        context=self.context()
+        raw='😀Ж𐐀'*7000
+        context['cases'][0]['trace']=[dict(event_id='event',result_text=raw,result_excerpt=raw[:8000],total_length=len(raw),tool='execute_sql')]
+        script=r'''
+const {default:extension}=await import(process.argv[1]);
+const tools=new Map(); let active=[];
+extension({registerTool:t=>tools.set(t.name,t),setActiveTools:n=>active=n,getActiveTools:()=>active,on:()=>{}});
+const call=(args)=>tools.get('read_tool_result').execute('id',args);
+const first=await call({instance_id:'local001',event_id:'event',offset:0,limit:8000});
+const second=await call({instance_id:'local001',event_id:'event',offset:8000,limit:8000});
+const third=await call({instance_id:'local001',event_id:'event',offset:16000,limit:8000});
+const unknown=await call({instance_id:'holdout',event_id:'event'});
+const negative=await call({instance_id:'local001',event_id:'event',offset:-1});
+const wrongEvent=await call({instance_id:'local001',event_id:'missing'});
+console.log(JSON.stringify({first,second,third,unknown,negative,wrongEvent}));
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp)
+            (directory/'optimizer-context.json').write_text(json.dumps(context))
+            process=subprocess.run([str(ROOT/'node_modules/node/bin/node'),'--input-type=module','-e',script,str(ROOT/'.pi/optimizer-tools.mjs')],cwd=directory,capture_output=True,text=True)
+            self.assertEqual(process.returncode,0,process.stderr)
+            result=json.loads(process.stdout)
+            pages=[result[k]['details'] for k in ('first','second','third')]
+            self.assertEqual(''.join(p['text'] for p in pages),raw)
+            self.assertEqual([p['next_offset'] for p in pages],[8000,16000,None])
+            self.assertTrue(pages[-1]['done'])
+            for k in ('unknown','negative','wrongEvent'):
+                self.assertTrue(result[k]['isError'])
 
     async def test_pipeline_dry_run_and_candidate_replay(self):
         from sql_evolution.agent import task_message

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import difflib
 import hashlib
 import json
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -19,15 +20,15 @@ from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA
 
 
 def question_key(question: str) -> str:
-    return " ".join(question.casefold().split()).rstrip(".?!")
+    # Explicit shared whitespace alphabet, identical to generator-tools.mjs.
+    whitespace = r"[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+"
+    return re.sub(whitespace, " ", question.lower()).strip(" ").rstrip(".?!")
 
 
 def validate_context(context: dict) -> None:
     from sql_evolution.agent import validate_sql_context
     validate_optimizer_context(context)
     validate_version(context["candidate"])
-    if context["candidate"] == context["version"]:
-        raise ValueError("Generator requires changed solver artifacts")
     validate_sql_context({"url": context["url"], "db": "assigned",
                           "max_tool_calls": context["max_tool_calls"], "max_turns": context["max_turns"]})
     if type(context.get("count")) is not int or not 1 <= context["count"] <= 20:
@@ -42,7 +43,7 @@ def build_context(optimization_dir: Path, *, data_dir: Path = DEFAULT_DATA,
                   service_url: str = "http://127.0.0.1:8000", count: int = 5,
                   max_tool_calls: int = 40, max_turns: int = 20) -> dict:
     report = json.loads((optimization_dir / "report.json").read_text())
-    if report.get("status") != "accepted" or not report.get("gate", {}).get("accepted"):
+    if report.get("status") not in ("accepted", "applied", "unchanged"):
         raise ValueError("Generator requires an accepted optimization")
     source = json.loads((optimization_dir / "context.json").read_text())
     candidate = load_version(optimization_dir / "candidate.json")

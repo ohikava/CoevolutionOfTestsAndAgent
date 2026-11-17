@@ -8,7 +8,7 @@ export default function (pi) {
   const context = JSON.parse(readFileSync(join(dir, "optimizer-context.json"), "utf8"));
   let candidate = structuredClone(context.version);
   let calls = 0, turns = 0, finished = false;
-  const names = ["read_case", "update_prompt", "upsert_skill", "delete_skill", "update_tool_description", "finish_optimization"];
+  const names = ["read_case", "read_tool_result", "update_prompt", "upsert_skill", "delete_skill", "update_tool_description", "finish_optimization"];
   const text = (limit) => Type.String({ minLength: 1, maxLength: limit });
   const slug = Type.String({ pattern: "^[a-z][a-z0-9-]{0,63}$", maxLength: 64 });
   function validateCandidate() {
@@ -52,8 +52,20 @@ export default function (pi) {
     ({ instance_id, offset = 0 }) => {
       const value = context.cases.find(c => c.instance_id === instance_id);
       if (!value) throw new Error("Unknown development case");
-      const trace = value.trace.slice(offset, offset + 5);
-      return { ...value, trace, next_offset: offset + trace.length < value.trace.length ? offset + trace.length : null };
+      const trace = value.trace.slice(offset, offset + 5).map(({result_text, ...event}) => event);
+      return { ...value, trace, total_events: value.trace.length, next_offset: offset + trace.length < value.trace.length ? offset + trace.length : null };
+    });
+  register("read_tool_result", "Read saved tool output by Unicode character offset; never re-executes tools.",
+    { instance_id: text(100), event_id: text(100), offset: Type.Optional(Type.Integer({minimum: 0})),
+      limit: Type.Optional(Type.Integer({minimum: 1, maximum: 8000})) },
+    ({instance_id, event_id, offset=0, limit=8000}) => {
+      if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 8000) throw new Error("Invalid pagination");
+      const event = context.cases.find(c => c.instance_id === instance_id)?.trace.find(e => e.event_id === event_id);
+      if (!event) throw new Error("Unknown train event");
+      const chars = Array.from(event.result_text);
+      const end = Math.min(chars.length, offset + limit);
+      return {text: chars.slice(offset, end).join(""), total_length: chars.length,
+        next_offset: end < chars.length ? end : null, done: end >= chars.length};
     });
   register("update_prompt", "Replace only the solver system prompt with general instructions.", { content: text(60000) },
     ({ content }) => { candidate.prompt = content; return { updated: "prompt" }; });

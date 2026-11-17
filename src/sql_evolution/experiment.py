@@ -1,0 +1,512 @@
+"""Fixed-horizon paired experiment. All training precedes all holdout access."""
+import argparse
+import asyncio
+from contextlib import asynccontextmanager
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import sqlite3
+import subprocess
+import sys
+import time
+import tomllib
+from uuid import uuid4
+from urllib.request import urlopen
+
+from sql_evolution.accounting import collect, totals
+from sql_evolution.agent import select_tasks, task_message
+from sql_evolution.artifacts import current_version, load_version, version_hash
+from sql_evolution.batch import run_batch
+from sql_evolution.datasets import digest, make_split, persist_snapshot, read, save, snapshot
+from sql_evolution.evaluation import Evaluator
+from sql_evolution.generator import question_key, validate_candidates
+from sql_evolution.optimizer import build_context, compare_evaluations
+from sql_evolution.pi import ROOT, run_role
+from sql_evolution.sql_server import DEFAULT_DATA, DatabaseService
+
+DEFAULTS = dict(arms=['static', 'dynamic'], split_seeds=[42], replicates=3,
+    split_mode='task', train_fraction=.8, training_protocol='fixed_horizon',
+    max_iterations=30, checkpoint_iterations=list(range(31)), holdout_target_accuracy=.8,
+    target_operator='>=', min_stable_checkpoints=3, generated_per_iteration=3,
+    update_policy='always_valid', max_tool_calls=20, max_turns=12,
+    generation_max_tool_calls=40, generation_max_turns=20, reviewer_attempts=2,
+    generation_attempts=1, logging_mode='metadata', semantic_validation_policy='independent_sql')
+
+
+def configuration(path):
+    supplied = tomllib.loads(Path(path).read_text())
+    unknown = set(supplied) - set(DEFAULTS) - {'data_dir'}
+    if unknown:
+        raise ValueError(f'Unknown configuration fields: {sorted(unknown)}')
+    cfg = {**DEFAULTS, **supplied}
+    if cfg['arms'] != ['static', 'dynamic'] or cfg['training_protocol'] != 'fixed_horizon' or cfg['update_policy'] != 'always_valid':
+        raise ValueError('Comparison requires paired arms, fixed_horizon and always_valid')
+    for key in ('replicates', 'max_iterations', 'min_stable_checkpoints', 'reviewer_attempts', 'generation_attempts'):
+        if type(cfg[key]) is not int or cfg[key] < 1:
+            raise ValueError(f'{key} must be positive integer')
+    for key, upper in [('max_tool_calls',100), ('max_turns',100), ('generation_max_tool_calls',100), ('generation_max_turns',100), ('generated_per_iteration',20)]:
+        if type(cfg[key]) is not int or not 1 <= cfg[key] <= upper:
+            raise ValueError(f'Invalid {key}')
+    cp = cfg['checkpoint_iterations']
+    if not cp or any(type(i) is not int for i in cp) or sorted(set(cp)) != cp or cp[0] != 0 or cp[-1] != cfg['max_iterations']:
+        raise ValueError('Checkpoint schedule must increase from zero to horizon')
+    if (not cfg['split_seeds'] or any(type(s) is not int for s in cfg['split_seeds'])
+            or len(set(cfg['split_seeds'])) != len(cfg['split_seeds'])):
+        raise ValueError('Unique integer split seeds required')
+    if not 0 <= cfg['holdout_target_accuracy'] <= 1 or cfg['target_operator'] != '>=':
+        raise ValueError('Invalid target criterion')
+    if cfg['logging_mode'] not in ('metadata', 'content') or cfg['semantic_validation_policy'] != 'independent_sql':
+        raise ValueError('Invalid logging/semantic policy')
+    return cfg
+
+
+def fingerprint(data_dir):
+    files = [ROOT/'.pi/roles.toml', ROOT/'uv.lock', ROOT/'package-lock.json', ROOT/'pyproject.toml']
+    for folder in (ROOT/'prompts', ROOT/'skills', ROOT/'.pi', ROOT/'src/sql_evolution', data_dir):
+        files.extend(p for p in folder.rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc')
+    return {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(set(files)) if p.is_file()}
+
+
+def prepare(directory, cfg, data_dir):
+    directory.mkdir(parents=True, exist_ok=False)
+    evaluator = Evaluator(data_dir)
+    tasks = select_tasks(data_dir, limit=None)
+    for task in tasks:
+        task_message(task, data_dir)
+        evaluator.references(task['instance_id'])
+    splits = [make_split(tasks, seed, cfg['train_fraction'], cfg['split_mode']) for seed in cfg['split_seeds']]
+    save(directory/'split.json', splits)
+    save(directory/'config.json', cfg)
+    version = current_version(ROOT)
+    save(directory/'initial-version.json', version)
+    def command(*args):
+        try:
+            return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+    save(directory/'manifest.json', dict(experiment_id=directory.name, config_sha256=digest(cfg),
+        files=fingerprint(data_dir), git_sha=command('git','rev-parse','HEAD'),
+        git_dirty=command('git','status','--porcelain'), python=platform.python_version(),
+        node=command(str(ROOT/'node_modules/node/bin/node'),'--version'),
+        initial_agent_sha256=version_hash(version), data_dir=str(data_dir.resolve()),
+        runtime=tomllib.loads((ROOT/'.pi/roles.toml').read_text()),
+        cost_allocation='Each arm pays its own baseline and checkpoint evaluation; no shared model executions.',
+        planned_runs=[dict(split_seed=s['seed'], replicate_id=r, arm=a) for s in splits
+                      for r in range(cfg['replicates']) for a in cfg['arms']]))
+    save(directory/'state.json', {'status':'prepared', 'training_frozen':False, 'arms':{}})
+
+
+@asynccontextmanager
+async def sql_service(data_dir, existing=None):
+    if existing:
+        with urlopen(existing+'/health', timeout=5) as response:
+            health = json.load(response)
+        service = DatabaseService(data_dir)
+        hashes = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k,p in service.paths.items()}
+        if health.get('read_only') is not True or health.get('database_sha256') != hashes:
+            raise ValueError('SQL service data identity mismatch')
+        yield existing
+        return
+    process = await asyncio.create_subprocess_exec(sys.executable, '-u', '-m', 'sql_evolution.sql_server',
+        '--data-dir', str(data_dir), '--port', '0', stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE)
+    try:
+        line = (await asyncio.wait_for(process.stdout.readline(), 15)).decode()
+        import re
+        match = re.search(r'http://127.0.0.1:\d+', line)
+        if not match:
+            raise RuntimeError('SQL service failed to start: '+line)
+        url = match.group()
+        with urlopen(url+'/health', timeout=5) as response:
+            if not json.load(response).get('read_only'):
+                raise RuntimeError('SQL service is not read-only')
+        yield url
+    finally:
+        if process.returncode is None:
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 5)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+
+
+class Experiment:
+    def __init__(self, directory, *, role_runner=run_role, langfuse=False):
+        self.root = Path(directory).resolve()
+        self.cfg = read(self.root/'config.json')
+        self.manifest = read(self.root/'manifest.json')
+        self.data_dir = Path(self.manifest['data_dir'])
+        self.role_runner = role_runner
+        self.langfuse = langfuse
+        self.state = read(self.root/'state.json')
+        self.base = read(self.root/'initial-version.json')
+        if digest(self.cfg) != self.manifest['config_sha256'] or version_hash(self.base) != self.manifest['initial_agent_sha256']:
+            raise ValueError('Configuration or initial version integrity mismatch')
+        expected=[make_split(select_tasks(self.data_dir,limit=None),seed,self.cfg['train_fraction'],self.cfg['split_mode']) for seed in self.cfg['split_seeds']]
+        if read(self.root/'split.json') != expected:
+            raise ValueError('Split integrity mismatch')
+
+    def commit(self):
+        save(self.root/'state.json', self.state)
+
+    async def execute(self, role, message, directory, *, metadata, **kwargs):
+        directory.mkdir(parents=True, exist_ok=True)
+        done = directory/'completed.json'
+        if done.exists():
+            value = read(done)
+            return value['result'], Path(value['execution_dir'])
+        attempts = sorted(directory.glob('attempt-*'))
+        if attempts:
+            prior=attempts[-1]
+            saved=prior/'pi/result.json'
+            if saved.exists():
+                try:
+                    recovered=read(saved)
+                except json.JSONDecodeError:
+                    recovered={}
+                if recovered.get('status')=='completed' and recovered.get('answer'):
+                    recovered['execution_id']=read(prior/'execution.json')['execution_id']
+                    for p in (prior/'pi').iterdir():
+                        if p.is_file():
+                            (prior/p.name).write_bytes(p.read_bytes())
+                    save(prior/'result.json',recovered)
+                    save(done,{'result':recovered,'execution_dir':str(prior)})
+                    return recovered,prior
+        attempt = len(attempts)+1
+        target = directory/f'attempt-{attempt:04d}'
+        # run_role creates the target itself; reserve an execution marker beside it first.
+        target.mkdir()
+        execution_id = uuid4().hex
+        meta = {'checkpoint_iteration': None, 'task_id': None, 'task_source': None, 'metric_version': None,
+                'dataset_version': None, 'agent_version': None, **metadata, 'execution_id': execution_id, 'attempt': attempt, 'role': role,
+                'experiment_id': self.root.name, 'started_at': time.time()}
+        save(target/'execution.json', meta)
+        runtime_dir = target/'pi'
+        started = time.monotonic()
+        from sql_evolution.tracing import experiment_context
+        token = experiment_context.set(meta)
+        from sql_evolution.tracing import session_id
+        session_token = session_id.set(f"{self.root.name}:{meta.get('split_seed')}:{meta.get('replicate_id')}:{meta.get('arm')}")
+        try:
+            result = await self.role_runner(role, message, run_dir=runtime_dir, **kwargs)
+            result['execution_id'] = execution_id
+            save(target/'result.json', result)
+            # Expose fixed model artifacts at attempt root; retain original RPC directory.
+            for p in runtime_dir.iterdir():
+                if p.is_file() and p.name != 'result.json':
+                    (target/p.name).write_bytes(p.read_bytes())
+            save(done, {'result':result, 'execution_dir':str(target)})
+            return result, target
+        except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
+            if (runtime_dir/'result.json').exists():
+                save(target/'result.json', read(runtime_dir/'result.json'))
+            for name in ('events.jsonl', 'sql-tools.jsonl', 'generator-tools.jsonl'):
+                if (runtime_dir/name).exists():
+                    (target/name).write_bytes((runtime_dir/name).read_bytes())
+            # Only explicit solver budget/missing-submission failures are scored zero.
+            if role == 'agent' and any(s in str(exc).lower() for s in ('budget exhausted', 'without submitting sql', 'without a text answer')):
+                result = read(target/'result.json') if (target/'result.json').exists() else {}
+                result.update(status='solver_failure', error=str(exc), execution_id=execution_id)
+                save(target/'result.json', result)
+                save(done, {'result':result, 'execution_dir':str(target)})
+                return result, target
+            raise
+        finally:
+            session_id.reset(session_token)
+            experiment_context.reset(token)
+            meta['duration_seconds'] = time.monotonic()-started
+            save(target/'execution.json', meta)
+            collect(self.root)
+
+    async def batch(self, dataset, version, directory, meta, cached=None):
+        return await run_batch(dataset['tasks'], dataset['references'], output_dir=directory,
+            agent_version=version, data_dir=self.data_dir, service_url=self.url, execute=self.execute,
+            metadata={**meta,'dataset_version':dataset['sha256']}, provenance=dataset['provenance'],
+            max_tool_calls=self.cfg['max_tool_calls'], max_turns=self.cfg['max_turns'],
+            langfuse=self.langfuse, cached=cached, environment_hash=digest(self.manifest['files']))
+
+    def training_totals(self, meta):
+        return totals([r for r in collect(self.root) if all(r.get(k)==meta[k] for k in ('split_seed','replicate_id','arm'))
+                       and r.get('phase') != 'checkpoint_holdout'])
+
+    async def generation(self, context, version, directory, meta, dataset, iteration):
+        finished = directory/'admission.json'
+        if finished.exists():
+            return read(finished)
+        service = DatabaseService(self.data_dir)
+        context = {**context, 'candidate':version, 'optimization': read(directory.parent/'optimization.json'),
+            'url':self.url, 'count':self.cfg['generated_per_iteration'], 'allow_partial': True,
+            'max_tool_calls':self.cfg['generation_max_tool_calls'], 'max_turns':self.cfg['generation_max_turns'],
+            'databases': sorted({t['db'] for t in dataset['tasks']}),
+            'existing_questions':[t['question'] for t in dataset['tasks']], 'changes':(directory.parent/'changes.diff').read_text()}
+        context['database_sha256'] = {db: hashlib.sha256(service.paths[db].read_bytes()).hexdigest() for db in context['databases']}
+        history_path = directory.parent.parent/'generation-history.json'
+        history = read(history_path) if history_path.exists() else []
+        context['existing_questions'] += [h['question'] for h in history]
+        context['rejection_history'] = history
+        admitted, rejected = [], []
+        seen = {question_key(q) for q in context['existing_questions']}
+        for attempt in range(self.cfg['generation_attempts']):
+            context['count'] = self.cfg['generated_per_iteration'] - len(admitted)
+            _, target = await self.execute('generator', 'Generate development cases from this context.\n'+json.dumps({k:v for k,v in context.items() if k not in ('cases','version','candidate')}, ensure_ascii=False),
+                directory/f'generation-{attempt}', metadata={**meta,'phase':'generation'}, generator_context=context, langfuse=self.langfuse)
+            candidates = read(target/'candidates.json') if (target/'candidates.json').exists() else []
+            for n, candidate in enumerate(candidates):
+                key = digest(candidate)
+                review_path = directory/f'review-{key}.json'
+                if question_key(candidate.get('question', '')) in seen:
+                    rejected.append({'question':candidate.get('question',''), 'status':'rejected','reason':'duplicate_accumulated_train_or_generation'})
+                    continue
+                seen.add(question_key(candidate.get('question','')))
+                if review_path.exists():
+                    decision = read(review_path)
+                else:
+                    decision = {'question':candidate.get('question',''), 'status':'rejected'}
+                    try:
+                        checked = validate_candidates([candidate], {**context,'count':1}, service)[0]
+                        decision['stages'] = ['execution_checked']
+                        payload = {**candidate, 'schema':service.schema(candidate['db'])}
+                        for retry in range(self.cfg['reviewer_attempts']):
+                            response, _ = await self.execute('reviewer', json.dumps(payload, ensure_ascii=False),
+                                directory/f'reviewer-{key}-{retry}', metadata={**meta,'phase':'semantic_validation'}, langfuse=self.langfuse)
+                            try:
+                                review = json.loads(response['answer'].strip().removeprefix('```json').removesuffix('```'))
+                                if type(review.get('approved')) is not bool or not isinstance(review.get('reason'), str):
+                                    raise ValueError('Invalid reviewer decision')
+                                independent = service.query(candidate['db'], review['independent_sql'], 1000, 10)
+                                from sql_evolution.loop import compare_rows
+                                approved = review['approved'] and compare_rows(independent, checked['reference_execution'])
+                                # Stability of reference execution is independently rechecked.
+                                approved = approved and compare_rows(checked['reference_execution'], service.query(candidate['db'], candidate['reference_sql'],1000,10))
+                                decision.update(status='admitted' if approved else 'rejected', review=review,
+                                    reason=review['reason'], stages=['execution_checked','semantic_checked'])
+                                break
+                            except (ValueError, KeyError, sqlite3.Error) as exc:
+                                decision['reason'] = str(exc)
+                    except (ValueError, KeyError, sqlite3.Error) as exc:
+                        decision['reason'] = str(exc)
+                    save(review_path, decision)
+                # Deterministic IDs make a resumed admission idempotent.
+                task_id = 'syn-'+digest([meta['split_seed'],meta['replicate_id'],iteration,key])[:24]
+                if decision['status'] == 'admitted':
+                    admitted.append({'task':{'instance_id':task_id,'db':candidate['db'],'question':candidate['question']},
+                        'reference':candidate, 'provenance':{'source':'synthetic','parent_failure_ids':candidate['parent_failure_ids'],
+                        'created_iteration':iteration,'agent_version':version_hash(version),'review_status':'admitted',
+                        'review':decision}})
+                else:
+                    rejected.append(decision)
+                context['existing_questions'].append(candidate['question'])
+                history.append(decision)
+            if len(admitted) >= self.cfg['generated_per_iteration']:
+                break
+        save(history_path, history)
+        value = {'admitted':admitted, 'rejected':rejected, 'generated':len(admitted)+len(rejected)}
+        save(finished, value)
+        return value
+
+    async def train(self, split, replicate, arm):
+        key = f"{split['seed']}:{replicate}:{arm}"
+        root = self.root/f"split-{split['seed']}"/f'replicate-{replicate}'/arm
+        root.mkdir(parents=True, exist_ok=True)
+        meta = dict(split_seed=split['seed'], replicate_id=replicate, arm=arm, split_hash=split['sha256'])
+        from sql_evolution.tracing import session_id
+        token = session_id.set(f'{self.root.name}:{key}')
+        try:
+            self.state['arms'][key] = {'status':'training'}
+            self.commit()
+            version = self.base
+            dataset = snapshot(split['train'])
+            batch = root/'initial-train'
+            records, score = await self.batch(dataset, version, batch, {**meta,'iteration':0,'phase':'initial_train'})
+            checkpoint = dict(iteration=0, version=version, dataset=dataset, batch=str(batch), score=score,
+                training=self.training_totals(meta), update_status='initial', optimizer_calls=0, applied=0, unchanged=0)
+            cp_path = root/'checkpoints/0.json'
+            if not cp_path.exists():
+                save(cp_path, checkpoint)
+            optimizer_calls = applied = unchanged = 0
+            for iteration in range(1,self.cfg['max_iterations']+1):
+                path = root/'checkpoints'/f'{iteration}.json'
+                if path.exists():
+                    checkpoint = read(path)
+                    version, dataset, batch = checkpoint['version'], checkpoint['dataset'], Path(checkpoint['batch'])
+                    records = [json.loads(x) for x in (batch/'evaluation.jsonl').read_text().splitlines()]
+                    optimizer_calls, applied, unchanged = (checkpoint[k] for k in ('optimizer_calls','applied','unchanged'))
+                    continue
+                directory = root/f'iteration-{iteration}'
+                directory.mkdir(exist_ok=True)
+                before = records
+                failures = [r for r in before if r['score']==0]
+                status, reason = 'unchanged', 'no_failures'
+                admission = {'admitted':[], 'rejected':[], 'generated':0}
+                if failures:
+                    context = build_context(batch)
+                    meta = {**meta, 'dataset_version':dataset['sha256'], 'agent_version':version_hash(version)}
+                    save(directory/'context.json', context)
+                    _, target = await self.execute('optimizer', 'Improve this solver; read cases as needed.\n'+json.dumps({'version':version,'cases':[{k:c[k] for k in ('instance_id','evaluation','provenance')} for c in context['cases']]}),
+                        directory/'optimizer', metadata={**meta,'iteration':iteration,'phase':'optimization'}, optimizer_context=context, langfuse=self.langfuse)
+                    optimizer_calls += 1
+                    candidate = load_version(target/'candidate.json')
+                    save(directory/'optimization.json', read(target/'optimization.json'))
+                    (directory/'changes.diff').write_text(''.join(difflib.unified_diff(json.dumps(version,indent=2).splitlines(True),json.dumps(candidate,indent=2).splitlines(True))))
+                    if candidate != version:
+                        status = 'applied'
+                        version = candidate
+                        batch = directory/'validation'
+                        records, score = await self.batch(dataset, version, batch, {**meta,'iteration':iteration,'phase':'candidate_validation'})
+                    reason = None
+                    if arm == 'dynamic':
+                        admission = await self.generation(context,version,directory/'generation', {**meta,'iteration':iteration,'agent_version':version_hash(version)},dataset,iteration)
+                comparison = compare_evaluations(before, records)
+                old_accuracy = sum(r['score'] for r in before)/len(before)
+                same_accuracy = sum(r['score'] for r in records)/len(records)
+                if admission['admitted']:
+                    tasks = dataset['tasks']+[a['task'] for a in admission['admitted']]
+                    references = {**dataset['references'], **{a['task']['instance_id']:a['reference'] for a in admission['admitted']}}
+                    provenance = {**dataset['provenance'], **{a['task']['instance_id']:a['provenance'] for a in admission['admitted']}}
+                    dataset = snapshot(tasks,references,provenance)
+                    cached = {r['instance_id']:batch/r['instance_id'] for r in records}
+                    batch = directory/'extended-train'
+                    records, score = await self.batch(dataset, version, batch, {**meta,'iteration':iteration,'phase':'train_extension'},cached)
+                persist_snapshot(self.root/'datasets', dataset)
+                optimizer_calls=sum(r['role']=='optimizer' for r in collect(self.root) if all(r.get(k)==meta[k] for k in ('split_seed','replicate_id','arm')))
+                applied += status=='applied'
+                unchanged += status=='unchanged'
+                checkpoint = dict(iteration=iteration, version=version, agent_hash=version_hash(version), dataset=dataset,
+                    batch=str(batch), score=score, update_status=status, reason=reason,
+                    comparison=comparison, delta_accuracy=same_accuracy-old_accuracy,
+                    generated=admission['generated'], admitted=len(admission['admitted']), rejected=len(admission['rejected']),
+                    training=self.training_totals(meta), optimizer_calls=optimizer_calls, applied=applied, unchanged=unchanged)
+                save(path, checkpoint)
+                from sql_evolution.tracing import enqueue_event
+                event={k:v for k,v in checkpoint.items() if k not in ('version','dataset')}
+                event['agent_hash']=version_hash(version)
+                event['dataset_hash']=dataset['sha256']
+                if self.cfg['logging_mode']=='content' and (directory/'changes.diff').exists():
+                    changes=(directory/'changes.diff').read_text()
+                    event['diff_excerpt']=changes[:8000]
+                    event['diff_excerpt_truncated']=len(changes)>8000
+                enqueue_event(self.root, f'{key}:{iteration}', 'iteration-summary', {**meta,'iteration':iteration,'agent_version':version_hash(version),'dataset_version':dataset['sha256']}, event)
+                from sql_evolution.tracing import shared_client, deliver_outbox
+                if shared_client.get() is not None:
+                    deliver_outbox(self.root, shared_client.get(), include_experiments=False)
+                print(f'{key} iteration {iteration}/{self.cfg["max_iterations"]}: {status}, train={score["accuracy"]}, size={len(dataset["tasks"])}',flush=True)
+            self.state['arms'][key] = {'status':'trained','final_checkpoint':str(path)}
+            self.commit()
+        except BaseException as exc:
+            self.state['arms'][key] = {'status':'error','error':str(exc) or type(exc).__name__}
+            self.commit()
+            raise
+        finally:
+            session_id.reset(token)
+
+    async def run(self, service_url=None):
+        if fingerprint(self.data_dir) != self.manifest['files']:
+            raise ValueError('Code, runtime, locks or data changed since experiment creation')
+        splits = read(self.root/'split.json')
+        async with sql_service(self.data_dir, service_url) as self.url:
+            errors = []
+            for split in splits:
+                for replicate in range(self.cfg['replicates']):
+                    for arm in self.cfg['arms']:
+                        key=f"{split['seed']}:{replicate}:{arm}"
+                        if self.state['arms'].get(key,{}).get('status') == 'trained':
+                            continue
+                        try:
+                            await self.train(split,replicate,arm)
+                        except (ValueError,RuntimeError,OSError,TimeoutError,sqlite3.Error) as exc:
+                            errors.append(str(exc))
+            if errors:
+                self.state.update(status='interrupted', errors=errors)
+                self.commit()
+                raise RuntimeError('Training interrupted: '+'; '.join(errors))
+            # Durable barrier: every planned arm is trained before first holdout call.
+            self.state.update(training_frozen=True,status='holdout')
+            self.commit()
+            for split in splits:
+                holdout = snapshot(split['holdout'])
+                for replicate in range(self.cfg['replicates']):
+                    for arm in self.cfg['arms']:
+                        root=self.root/f"split-{split['seed']}"/f'replicate-{replicate}'/arm
+                        for iteration in self.cfg['checkpoint_iterations']:
+                            target=root/'holdout'/f'{iteration}.json'
+                            if target.exists() and read(target)['score']['valid']:
+                                continue
+                            cp=read(root/'checkpoints'/f'{iteration}.json')
+                            meta=dict(split_seed=split['seed'],replicate_id=replicate,arm=arm,iteration=iteration,
+                                checkpoint_iteration=iteration,phase='checkpoint_holdout',split_hash=split['sha256'])
+                            records,score=await self.batch(holdout,cp['version'],root/'holdout'/f'batch-{iteration}',meta)
+                            cost=totals([r for r in collect(self.root) if all(r.get(k)==v for k,v in meta.items())])
+                            save(target,dict(**meta,agent_hash=version_hash(cp['version']),score=score,records=records,
+                                training=cp['training'],holdout_cost=cost))
+            from sql_evolution.reporting import report
+            result=report(self.root)
+            from sql_evolution.tracing import enqueue_event
+            enqueue_event(self.root, 'comparison-final', 'comparison-summary', {'experiment_id':self.root.name},result)
+            self.state['status']='complete'
+            self.commit()
+            return result
+
+
+async def launch(args):
+    if args.resume:
+        directory=args.resume.resolve()
+        if args.config and configuration(args.config) != read(directory/'config.json'):
+            raise ValueError('Resume configuration differs')
+    else:
+        cfg=configuration(args.config or ROOT/'configs/comparison.toml')
+        directory=(args.output_dir or ROOT/'runs'/('comparison-'+uuid4().hex[:12])).resolve()
+        prepare(directory,cfg,Path(cfg.get('data_dir',DEFAULT_DATA)))
+    lock=(directory/'runner.lock').open('a')
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RuntimeError('Another runner owns this experiment')
+    if args.dry_run:
+        print(json.dumps({'run_dir':str(directory),'status':'prepared','config':read(directory/'config.json')},indent=2))
+        return
+    if not os.environ.get('OPENROUTER_API_KEY'):
+        raise ValueError('Set OPENROUTER_API_KEY')
+    for path in ('node_modules/node/bin/node','node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'):
+        if not (ROOT/path).exists():
+            raise RuntimeError('Run npm ci before starting experiment')
+    from sql_evolution.tracing import tracing_client, shared_client, logging_content, deliver_outbox
+    with tracing_client(enabled=args.langfuse) as client:
+        if client is not None and not client.auth_check():
+            raise RuntimeError('Langfuse preflight authentication failed')
+        token=shared_client.set(client)
+        content=logging_content.set(read(directory/'config.json')['logging_mode']=='content')
+        try:
+            print(json.dumps(await Experiment(directory,langfuse=args.langfuse).run(args.service_url),indent=2))
+        except BaseException as exc:
+            state=read(directory/'state.json')
+            state.update(status='interrupted', error=str(exc) or type(exc).__name__)
+            save(directory/'state.json',state)
+            raise
+        finally:
+            deliver_outbox(directory,client)
+            logging_content.reset(content)
+            shared_client.reset(token)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config',type=Path)
+    parser.add_argument('--output-dir',type=Path)
+    parser.add_argument('--resume',type=Path)
+    parser.add_argument('--service-url')
+    parser.add_argument('--dry-run',action='store_true')
+    parser.add_argument('--langfuse',action='store_true')
+    args=parser.parse_args()
+    try:
+        asyncio.run(launch(args))
+    except (ValueError,RuntimeError,OSError,TimeoutError,sqlite3.Error) as exc:
+        parser.exit(1,f'Error: {exc}\n')
+
+
+if __name__=='__main__':
+    main()

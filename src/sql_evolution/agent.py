@@ -189,3 +189,9 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+async def run_batch(tasks, reference_store, **kwargs):
+    """Common mixed-source evaluator (run_sample remains the benchmark adapter)."""
+    from sql_evolution.batch import run_batch as mixed_batch
+    return await mixed_batch(tasks, reference_store, **kwargs)

@@ -1,0 +1,21 @@
+arms = ["static", "dynamic"]
+split_seeds = [42, 43, 44]
+replicates = 3
+split_mode = "task"
+train_fraction = 0.8
+training_protocol = "fixed_horizon"
+max_iterations = 30
+checkpoint_iterations = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+holdout_target_accuracy = 0.80
+target_operator = ">="
+min_stable_checkpoints = 3
+generated_per_iteration = 3
+update_policy = "always_valid"
+semantic_validation_policy = "independent_sql"
+reviewer_attempts = 2
+generation_attempts = 1
+max_tool_calls = 20
+max_turns = 12
+generation_max_tool_calls = 40
+generation_max_turns = 20
+logging_mode = "content"

@@ -1,0 +1,127 @@
+"""Resumable mixed-source batch evaluation; references never enter solver inputs."""
+import json
+import sqlite3
+from pathlib import Path
+from sql_evolution import agent
+from sql_evolution.artifacts import version_hash
+from sql_evolution.datasets import digest, read, save, solver_task, safe_id
+from sql_evolution.evaluation import Evaluator
+from sql_evolution.loop import SYNTHETIC_METRIC, compare_rows
+
+
+def summary(records, provenance):
+    def score(rows):
+        valid = bool(rows) and all(r.get('score') in (0, 1) for r in rows)
+        correct = sum(r.get('score') == 1 for r in rows)
+        return dict(total=len(rows), correct=correct, accuracy=correct/len(rows) if valid else None,
+                    valid=valid, metrics=sorted({r['metric'] for r in rows}))
+    result = score(records)
+    result['metric'] = 'mixed-source-diagnostic-v1'
+    for source in ('original', 'synthetic'):
+        result[source] = score([r for r in records if provenance[r['instance_id']]['source'] == source])
+    return result
+
+
+async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_dir,
+                    service_url, execute, metadata=None, provenance=None,
+                    max_tool_calls=20, max_turns=12, langfuse=False, cached=None, environment_hash=None):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tasks = [solver_task(t) for t in tasks]
+    provenance = provenance or {t['instance_id']: {'source': 'original'} for t in tasks}
+    ids={t['instance_id'] for t in tasks}
+    if len(ids) != len(tasks) or set(provenance) != ids or not set(reference_store) <= ids:
+        raise ValueError('Batch tasks, references and provenance must match uniquely')
+    if any(provenance[i].get('review_status') != 'admitted' or provenance[i].get('source') != 'synthetic' for i in reference_store):
+        raise ValueError('Unreviewed synthetic tasks cannot enter the experiment batch')
+    manifest = {'agent_version_sha256': version_hash(agent_version),
+                'tasks_sha256': digest(tasks), 'references_sha256':digest(reference_store),
+                'environment_hash':environment_hash, 'max_tool_calls': max_tool_calls, 'max_turns': max_turns,
+                'dataset_sha256': __import__('hashlib').sha256((data_dir/'spider2-lite.jsonl').read_bytes()).hexdigest()}
+    old = output_dir / 'manifest.json'
+    if old.exists() and read(old) != manifest:
+        raise ValueError('Cannot resume a batch with changed inputs')
+    save(old, manifest)
+    save(output_dir/'tasks.json', tasks)
+    save(output_dir/'agent-version.json', agent_version)
+    save(output_dir/'provenance.json', provenance)
+    (output_dir/'submissions').mkdir(exist_ok=True)
+    evaluator = Evaluator(data_dir)
+    gold = {}
+    for t in tasks:
+        i = safe_id(t['instance_id'])
+        if i in reference_store:
+            gold[i] = evaluator.service.query(t['db'], reference_store[i]['reference_sql'], 1000, 10)
+            if gold[i]['truncated']:
+                raise ValueError('Truncated reference')
+        else:
+            evaluator.references(i)
+    records = []
+    for task in tasks:
+        i = task['instance_id']
+        key=digest([version_hash(agent_version),task,reference_store.get(i),environment_hash,
+                    max_tool_calls,max_turns,manifest['dataset_sha256']])
+        directory = output_dir/i
+        record_path = directory/'evaluation.json'
+        if record_path.exists():
+            record = read(record_path)
+            if record.get('score') in (0, 1):
+                records.append(record)
+                continue
+        if cached and i in cached:
+            if not environment_hash or not (cached[i]/'cache-key.json').exists() or read(cached[i]/'cache-key.json') != key:
+                raise ValueError('Cached evaluation identity mismatch')
+            directory.mkdir(exist_ok=True)
+            for source in cached[i].iterdir():
+                if source.is_file():
+                    (directory/source.name).write_bytes(source.read_bytes())
+            submission = directory/'submission.sql'
+            if submission.exists():
+                (output_dir/'submissions'/f'{i}.sql').write_text(submission.read_text())
+            records.append(read(directory/'evaluation.json'))
+            continue
+        directory.mkdir(exist_ok=True)
+        save(directory/'cache-key.json',key)
+        message = agent.task_message(task, data_dir) + f'\n\nBudget: {max_tool_calls} tool calls, {max_turns} assistant turns.'
+        context = dict(db=task['db'], url=service_url, max_tool_calls=max_tool_calls, max_turns=max_turns)
+        agent.validate_sql_context(context)
+        # execute allocates a new attempt directory; failed executions stay auditable.
+        result, execution_dir = await execute('agent', message, directory, metadata={**(metadata or {}),
+            'task_id': i, 'task_source': provenance[i]['source'], 'metric_version': SYNTHETIC_METRIC if i in gold else 'spider2-lite-column-v1', 'agent_version': version_hash(agent_version)},
+            sql_context=context, agent_version=agent_version, langfuse=langfuse)
+        directory.mkdir(exist_ok=True)
+        (directory/'input.txt').write_text(message)
+        for filename in ('sql-tools.jsonl', 'result.json'):
+            source = execution_dir/filename
+            if source.exists():
+                (directory/filename).write_bytes(source.read_bytes())
+        sql = result.get('answer')
+        if sql:
+            (output_dir/'submissions'/f'{i}.sql').write_text(sql)
+            (directory/'submission.sql').write_text(sql)
+        if i not in gold:
+            record = evaluator.evaluate(i, sql)
+        else:
+            record = dict(instance_id=i, metric=SYNTHETIC_METRIC, score=0, status='missing_submission')
+            if sql:
+                try:
+                    pred = evaluator.service.query(task['db'], sql, 1000, 10)
+                    matched = compare_rows(pred, gold[i])
+                    record.update(score=int(matched), status='correct' if matched else 'incorrect')
+                except sqlite3.Error as exc:
+                    record.update(status='execution_error', error=str(exc))
+                except (ValueError, OverflowError) as exc:
+                    record.update(score=None, status='evaluation_error', error=str(exc))
+        record.update(evaluation_id=digest([str(output_dir), i, result.get('run_id')]),
+                      trace_id=result.get('trace_id'), execution_id=result.get('execution_id'))
+        save(record_path, record)
+        from sql_evolution.tracing import enqueue_scores
+        enqueue_scores(output_dir, record)
+        records.append(record)
+        if record['score'] is None:
+            raise RuntimeError('Evaluation infrastructure error: ' + i)
+    for filename, values in [('evaluation.jsonl', records), ('results.jsonl', records)]:
+        (output_dir/filename).write_text(''.join(json.dumps(r, ensure_ascii=False)+'\n' for r in values))
+    result = summary(records, provenance)
+    save(output_dir/'summary.json', result)
+    return records, result

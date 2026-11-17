@@ -1,5 +1,6 @@
 """Local, read-only HTTP interface to Spider 2.0-Lite SQLite databases."""
 
+import hashlib
 import argparse
 from collections import Counter
 from contextlib import closing
@@ -98,6 +99,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/health":
             self.respond(200, {"status": "ok", "read_only": True,
                                "databases": len(self.service.paths),
+                               "database_sha256": {k: hashlib.sha256(p.read_bytes()).hexdigest() for k,p in self.service.paths.items()},
                                "tasks": sum(self.service.counts.values())})
         elif url.path == "/databases":
             self.respond(200, {"databases": [{"db": n, "tasks": self.service.counts[n]}

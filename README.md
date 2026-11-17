@@ -417,3 +417,83 @@ uv run --env-file .env python -m sql_evolution.loop --batch-dir runs/<sample-dir
 До независимой проверки эталонов это предварительное совпадение с ответами генератора.
 Один раунд не измеряет преимущество динамического датасета перед фиксированным:
 для этого нужны несколько итераций, контрольная ветка, повторы и отдельный holdout.
+
+## Paired static/dynamic experiment
+
+The fixed-horizon comparison is separate from the original one-round smoke runner:
+
+```bash
+uv run --locked --env-file .env python -m sql_evolution.experiment --config configs/comparison.toml --langfuse
+```
+
+`configs/comparison.toml` preregisters three split seeds, three paired repeats per
+split, 30 optimization attempts, every checkpoint from 0 through 30, a holdout
+threshold of `>= 0.80`, and at least three checkpoints in the final uninterrupted
+successful suffix. Training of **all** planned trajectories finishes before any
+holdout execution. Every valid update is applied, including regressions; unchanged
+and no-failure rounds consume an iteration. The final agent is always checkpoint 30.
+The shorter `configs/comparison-smoke.toml` checks plumbing, not the research hypothesis.
+
+Prepare splits, reference/document checks, hashes and the run schedule without LLM calls:
+
+```bash
+uv run --locked python -m sql_evolution.experiment --config configs/comparison.toml --dry-run --output-dir runs/comparison
+```
+
+Continue the prepared or interrupted experiment:
+
+```bash
+uv run --locked --env-file .env python -m sql_evolution.experiment --resume runs/comparison --langfuse
+```
+
+Resume checks code/data/runtime/lock hashes, retains regressed versions and completed
+per-task results, and assigns a fresh execution/attempt ID to interrupted requests.
+A request paid for before its response was saved remains an uncertain expense.
+Only one CLI runner can own a run directory. SQL is launched on a free local port
+and only that subprocess is terminated. `--service-url http://127.0.0.1:PORT` reuses
+an existing service only if its database content hashes match.
+
+The solver receives only task ID, question, database and permitted documentation.
+References live in a separate evaluator store. The optimizer sees mixed-source train
+cases, provenance and saved tool observations, including synthetic failures from the
+previous round. `read_tool_result` pages through full saved observations by event ID
+and Unicode character offset; SQL-level truncation cannot be undone.
+
+Dynamic generation uses only training databases and deduplicates against accumulated
+train and prior generation history. Execution checks precede an independent reviewer
+model call and execution of its independently proposed SQL. Only admitted tasks enter
+train. Generation/reviewer/tool repair budgets are fixed in the configuration; zero
+admissions do not restart a round forever. Automated semantic review can be wrong:
+inspect a sample of accepted tasks and record manual disagreements before using the
+results in the paper. `semantic-audit.csv` samples 10% of admitted tasks (at least one);
+fill `manual_decision` with `approve`, `reject` or `ambiguous` and add notes. Resume
+recomputes disagreement counts without changing frozen trajectories. Synthetic scores preserve whole rows, NULLs and duplicates;
+benchmark scores retain the Spider column metric. Their mixture is diagnostic only.
+
+Outputs include `state.json`, `manifest.json`, `split.json`, immutable dataset and
+agent checkpoints, all role artifacts, `ledger.json`, `comparison.json`,
+`iterations.csv`, `checkpoints.csv`, `finals.csv`, `paired.csv`, and SVG curves.
+Cost reports retain unknown expenses and a known subtotal, include failed calls and
+retries, and separate training, holdout and semantic review. Each arm pays its own
+initial train evaluation and every holdout checkpoint; there is no hidden sharing of
+baseline model calls. Cost to stability is retrospective and excludes subsequent
+training and holdout; training still runs to its full horizon. A missing stable suffix
+produces `stable_iteration=null`. Confidence intervals resample database clusters,
+including common databases across overlapping splits/repeats; small cluster counts
+limit precision. Conditional step comparisons include only pairs where both methods
+established stability, while achievement fractions include every planned run.
+
+`--langfuse` authenticates before model calls and shares one client across the run.
+`logging_mode="content"` includes questions, submitted SQL and bounded tool excerpts;
+`"metadata"` keeps those contents local. Raw RPC/reasoning events remain local.
+Scores have deterministic IDs in a durable outbox. `telemetry.json` reports delivery
+only after server reads confirm it; pending telemetry is retried on resume. Frozen
+holdout results are exported as SDK v5 local-dataset experiments using saved
+predictions (no extra model executions), linked by split hash, repeat, arm and
+checkpoint. Local experiment completion and telemetry delivery are separate states.
+
+Offline protocol verification, including a real owned SQL subprocess and fake LLMs:
+
+```bash
+uv run --locked python -m unittest discover -s tests -q
+```

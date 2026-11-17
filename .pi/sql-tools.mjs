@@ -19,6 +19,7 @@ export default function (pi) {
     let result;
     let isError = false;
     let ownsSubmission = false;
+    let sqlRequests = 0;
     try {
       if (submitted) throw new Error("A final SQL has already been submitted.");
       if (submissionInFlight) throw new Error("Final SQL submission is already in progress.");
@@ -39,6 +40,7 @@ export default function (pi) {
           max_rows: tool === "submit_sql" ? 1 : (params.max_rows ?? 50),
           timeout_seconds: 10 });
       }
+      if (tool !== "get_schema") sqlRequests++;
       const response = await fetch(url, options);
       result = await response.json();
       if (!response.ok) throw new Error(result.error ?? `SQL service HTTP ${response.status}`);
@@ -74,7 +76,7 @@ export default function (pi) {
       reminder: "Reserve a call for submit_sql; execution success is not a correctness score." };
     if (!submitted && calls >= config.max_tool_calls - 1) pi.setActiveTools(["submit_sql"]);
     appendFileSync(join(dir, "sql-tools.jsonl"), JSON.stringify({
-      call: number, tool, db: config.db, arguments: params, result, isError,
+      call: number, sql_requests: sqlRequests, tool, db: config.db, arguments: params, result, isError,
       elapsed_ms: Date.now() - started,
     }) + "\n");
     return { content: [{ type: "text", text: JSON.stringify(result) }], details: result,

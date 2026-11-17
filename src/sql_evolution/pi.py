@@ -13,7 +13,7 @@ import tomllib
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
-ROLES = ("agent", "optimizer", "generator")
+ROLES = ("agent", "optimizer", "generator", "reviewer")
 
 
 def sum_usage(messages: list[dict]) -> dict:
@@ -28,6 +28,7 @@ def sum_usage(messages: list[dict]) -> dict:
                 for cost_key, amount in value.items():
                     if isinstance(amount, (int, float)):
                         costs[cost_key] = costs.get(cost_key, 0) + amount
+    usage["cost_complete"] = bool(messages) and all(isinstance(m.get("usage", {}).get("cost", {}).get("total"), (int, float)) for m in messages)
     return usage
 
 
@@ -107,7 +108,7 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
         shutil.copyfile(ROOT / ".pi/optimizer-tools.mjs", extension)
         command.remove("--no-tools")
         command += ["--no-builtin-tools", "--tools",
-                    "read_case,update_prompt,upsert_skill,delete_skill,update_tool_description,finish_optimization",
+                    "read_case,read_tool_result,update_prompt,upsert_skill,delete_skill,update_tool_description,finish_optimization",
                     "--extension", str(extension)]
     if generator_context is not None:
         (run_dir / "generator-context.json").write_text(json.dumps(generator_context, ensure_ascii=False))
@@ -160,7 +161,7 @@ async def run_role(role: str, message: str | None = None, *,
     if generator_context:
         execution_limits = {"max_turns": generator_context["max_turns"]}
     from langfuse import propagate_attributes
-    from sql_evolution.tracing import PiObservations, session_id, tracing_client
+    from sql_evolution.tracing import PiObservations, session_id, tracing_client, experiment_context, logging_content
 
     result = {"role": role, "run_id": run_id, "run_dir": str(run_dir),
               "status": "running"}
@@ -171,9 +172,12 @@ async def run_role(role: str, message: str | None = None, *,
                                              manifest["runtime"]["timeout_seconds"], **execution_limits))
             else:
                 with propagate_attributes(session_id=session_id.get() or run_dir.parent.name,
-                                          tags=["sql-evolution", role]):
+                                          tags=["sql-evolution", role],
+                                          metadata={k:str(v) for k,v in experiment_context.get().items() if v is not None}):
                     with client.start_as_current_observation(name=f"pi-{role}", as_type="agent") as span:
                         result.update(trace_id=span.trace_id, observation_id=span.id)
+                        if logging_content.get():
+                            span.update(input=message)
                         observations = PiObservations(client, manifest["runtime"]["model"])
                         try:
                             result.update(await _execute(command, env, run_dir, message, check,
@@ -186,7 +190,9 @@ async def run_role(role: str, message: str | None = None, *,
                         finally:
                             observations.close()
                             _recover_usage(run_dir, result)
-                            span.update(metadata={"run_id": run_id, "role": role,
+                            if logging_content.get():
+                                span.update(output=result.get("answer"))
+                            span.update(metadata={**experiment_context.get(), "run_id": run_id, "role": role,
                                 "system_sha256": manifest["system_sha256"],
                                 "agent_version_sha256": manifest.get("agent_version_sha256"),
                                 "status": result["status"], "usage": result.get("usage", {}),
@@ -210,7 +216,11 @@ def _recover_usage(run_dir: Path, result: dict) -> None:
     for line in events_path.read_text().split("\n"):
         if not line:
             continue
-        event = json.loads(line)
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            result["usage_partial"] = True
+            continue
         if event.get("type") == "message_end" and event.get("message", {}).get("role") == "assistant":
             assistant.append(event["message"])
         turns += event.get("type") == "turn_start"
@@ -264,7 +274,7 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                         raise RuntimeError("Pi did not activate exactly the task SQL tools")
                 if (run_dir / "optimizer-context.json").exists():
                     ready = run_dir / "optimizer-tools-ready.json"
-                    expected = {"read_case", "update_prompt", "upsert_skill", "delete_skill",
+                    expected = {"read_case", "read_tool_result", "update_prompt", "upsert_skill", "delete_skill",
                                 "update_tool_description", "finish_optimization"}
                     if not ready.exists() or set(json.loads(ready.read_text())["tools"]) != expected:
                         raise RuntimeError("Pi did not activate exactly the optimizer tools")

@@ -11,9 +11,10 @@ export default function (pi) {
   let calls = 0, turns = 0, finished = false;
   let pending = Promise.resolve();
   let explorationSinceSave = 0;
+  let sqlRequests = 0;
   const explorationLimit = 8;
   const text = (maxLength = 60000) => Type.String({ minLength: 1, maxLength });
-  const normalize = q => q.toLowerCase().trim().replace(/\s+/g, " ").replace(/[.?!]+$/, "");
+  const normalize = q => q.toLowerCase().replace(/[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/gu, " ").replace(/^ +| +$/g, "").replace(/[.?!]+$/, "");
   const seen = new Set(context.existing_questions.map(normalize));
   async function request(db, sql, signal) {
     if (!context.databases.includes(db)) throw new Error("Database outside development context");
@@ -22,6 +23,7 @@ export default function (pi) {
     const url = sql === undefined ? `${context.url}/schema?db=${encodeURIComponent(db)}` : `${context.url}/query`;
     if (sql !== undefined) Object.assign(options, { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ db, sql, max_rows: 1000, timeout_seconds: 10 }) });
+    if (sql !== undefined) sqlRequests++;
     const response = await fetch(url, options);
     const result = await response.json();
     if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
@@ -39,6 +41,7 @@ export default function (pi) {
         await previous;
         try {
         let result, isError = false;
+        const requestsBefore = sqlRequests;
         try {
           if (finished) throw new Error("Generation already finished");
           if (++calls > context.max_tool_calls) throw new Error("Tool budget exhausted");
@@ -63,7 +66,7 @@ export default function (pi) {
         if (!finished && explorationSinceSave >= explorationLimit) pi.setActiveTools(["add_case", "finish_generation"]);
         else if (!finished) pi.setActiveTools(names);
         if (!finished && calls >= context.max_tool_calls - 1) pi.setActiveTools(["finish_generation"]);
-        appendFileSync(join(dir, "generator-tools.jsonl"), JSON.stringify({ tool: name, arguments: args, result, isError }) + "\n");
+        appendFileSync(join(dir, "generator-tools.jsonl"), JSON.stringify({ tool: name, sql_requests: sqlRequests - requestsBefore, arguments: args, result, isError }) + "\n");
         return { content: [{ type: "text", text: JSON.stringify(result) }], details: result, isError,
           terminate: finished || calls >= context.max_tool_calls };
         } finally { release(); }
@@ -74,7 +77,7 @@ export default function (pi) {
     ({ instance_id, offset = 0 }) => {
       const c = context.cases.find(c => c.instance_id === instance_id);
       if (!c) throw new Error("Unknown development case");
-      const trace = c.trace.slice(offset, offset + 5);
+      const trace = c.trace.slice(offset, offset + 5).map(({result_text, ...event}) => event);
       return { ...c, trace, next_offset: offset + trace.length < c.trace.length ? offset + trace.length : null };
     });
   register("get_schema", "Read DDL from a development database. Optionally filter to one table/view name.",
@@ -114,7 +117,8 @@ export default function (pi) {
         reference_rows: gold.row_count, counterexample_rows: wrong.row_count, status: "pending_semantic_review" };
     });
   register("finish_generation", "Finish after saving exactly the requested number of candidates.", {}, () => {
-    if (candidates.length !== context.count) throw new Error(`Need ${context.count} cases; saved ${candidates.length}`);
+    if (!context.allow_partial && candidates.length !== context.count) throw new Error(`Need ${context.count} cases; saved ${candidates.length}`);
+    writeFileSync(join(dir, "candidates.json"), JSON.stringify(candidates, null, 2));
     writeFileSync(join(dir, "generation.json"), JSON.stringify({ count: candidates.length }));
     finished = true;
     return { status: "pending_semantic_review", count: candidates.length };

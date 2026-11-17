@@ -1,0 +1,232 @@
+"""Protocol tests use real SQLite/evaluation and fake model calls (no paid calls)."""
+import copy
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch, MagicMock
+
+from sql_evolution.datasets import save, read, snapshot, make_split
+from sql_evolution.experiment import Experiment, DEFAULTS, prepare
+from sql_evolution.reporting import stability
+from sql_evolution.accounting import collect, totals
+from sql_evolution.optimizer import build_context
+from sql_evolution.tracing import deliver_outbox, enqueue_scores
+
+
+class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.data=self.root/'data'
+        dbs=self.data/'resource/databases'
+        dbs.mkdir(parents=True)
+        with sqlite3.connect(dbs/'demo.sqlite') as db:
+            db.executescript('CREATE TABLE items(x INTEGER); INSERT INTO items VALUES(1),(2),(2);')
+        tasks=[dict(instance_id=f'local{i:03}',db='demo',question=f'Return all item x values, case {i}.') for i in range(5)]
+        (self.data/'spider2-lite.jsonl').write_text('\n'.join(json.dumps(t) for t in tasks))
+        gold=self.data/'evaluation_suite/gold'
+        (gold/'exec_result').mkdir(parents=True)
+        (gold/'spider2lite_eval.jsonl').write_text('\n'.join(json.dumps(dict(instance_id=t['instance_id'],condition_cols=[],ignore_order=True)) for t in tasks))
+        for task in tasks:
+            (gold/'exec_result'/f"{task['instance_id']}.csv").write_text('x\n1\n2\n2\n')
+        self.calls=[]
+        self.fail_at=None
+        self.good=False
+        self.regress=False
+        self.reject_review=False
+
+    def config(self, **overrides):
+        return {**DEFAULTS,'replicates':1,'max_iterations':3,'checkpoint_iterations':[0,1,2,3],
+                'generated_per_iteration':1,**overrides}
+
+    async def fake(self,role,message,*,run_dir,**kwargs):
+        run_dir.mkdir(parents=True)
+        context=__import__('sql_evolution.tracing',fromlist=['experiment_context']).experiment_context.get()
+        self.calls.append(dict(context))
+        if self.fail_at and context.get('phase')==self.fail_at:
+            self.fail_at=None
+            save(run_dir/'result.json',{'status':'error','usage':{'totalTokens':2}})
+            raise RuntimeError('provider unavailable')
+        usage={'totalTokens':10,'input':6,'output':4,'cost':{'total':.01}}
+        if role=='agent':
+            self.assertNotIn('reference_sql',message)
+            self.assertNotIn('failure_hypothesis',message)
+            answer='SELECT x FROM items' if self.good else 'SELECT DISTINCT x FROM items'
+            if self.regress and 'local001' in message and 'A valid change' not in kwargs['agent_version']['prompt']:
+                answer='SELECT x FROM items'
+            if 'syn-' in message:
+                answer='SELECT DISTINCT x FROM items'
+            if context['phase']=='checkpoint_holdout':
+                self.assertTrue(read(self.directory/'state.json')['training_frozen'])
+                arms=read(self.directory/'state.json')['arms']
+                self.assertTrue(all(a['status']=='trained' for a in arms.values()))
+            # Long Unicode result for optimizer pagination; no gold context.
+            (run_dir/'sql-tools.jsonl').write_text(json.dumps({'tool':'execute_sql','arguments':{'sql':answer},'result':'😀Ж'*5000})+'\n')
+            return dict(status='completed',answer=answer,usage=usage,run_id=context['execution_id'])
+        if role=='optimizer':
+            ctx=kwargs['optimizer_context']
+            self.assertTrue(all(c['instance_id'] not in {t['instance_id'] for t in read(self.directory/'split.json')[0]['holdout']} for c in ctx['cases']))
+            candidate=copy.deepcopy(ctx['version'])
+            if context['iteration']==1:
+                candidate['prompt']+='\nA valid change that may regress.'
+            save(run_dir/'candidate.json',candidate)
+            save(run_dir/'optimization.json',dict(diagnosis='test',expected_effect='test',evidence_ids=[c['instance_id'] for c in ctx['cases'] if c['evaluation']['score']==0]))
+            return dict(status='completed',answer='done',usage=usage)
+        if role=='generator':
+            ctx=kwargs['generator_context']
+            failures=[c for c in ctx['cases'] if c['evaluation']['score']==0]
+            candidate=dict(db='demo',question=f'Return x for every item, preserving duplicates, generated iteration {context["iteration"]}.',
+                reference_sql='SELECT x FROM items',counterexample_sql='SELECT DISTINCT x FROM items',
+                parent_failure_ids=[failures[0]['instance_id']],targeted_change='Preserve duplicates',
+                failure_hypothesis='May deduplicate',reference_explanation='One value per item',difficulty='easy')
+            save(run_dir/'candidates.json',[candidate])
+            return dict(status='completed',answer='done',usage=usage)
+        return dict(status='completed',answer=json.dumps(dict(approved=not self.reject_review,reason='One row per item',independent_sql='SELECT x FROM items')),usage=usage)
+
+    async def create_run(self, cfg=None):
+        self.directory=self.root/'experiment'
+        prepare(self.directory,cfg or self.config(),self.data)
+        return Experiment(self.directory,role_runner=self.fake)
+
+    async def test_full_protocol_unchanged_growth_barrier_and_resume(self):
+        experiment=await self.create_run()
+        report=await experiment.run()
+        self.assertEqual(report['status'],'complete')
+        final={r['arm']:r for r in report['finals']}
+        self.assertEqual(final['static']['train_size'],4)
+        self.assertEqual(final['dynamic']['train_size'],7)
+        self.assertEqual(final['dynamic']['optimizer_calls'],3)
+        self.assertEqual(final['dynamic']['unchanged'],2)
+        self.assertIsNone(final['dynamic']['stable_iteration'])
+        root=self.directory/'split-42/replicate-0/dynamic'
+        ctx=build_context(Path(read(root/'checkpoints/3.json')['batch']))
+        self.assertTrue(any(c['instance_id'].startswith('syn-') and c['evaluation']['score']==0 for c in ctx['cases']))
+        self.assertGreater(ctx['cases'][0]['trace'][0]['total_length'],8000)
+        ledger=collect(self.directory)
+        self.assertEqual(len(ledger),len(self.calls))
+        calls=len(self.calls)
+        await Experiment(self.directory,role_runner=self.fake).run()
+        self.assertEqual(len(self.calls),calls)
+        self.assertEqual(len(collect(self.directory)),calls)
+        self.assertTrue((self.directory/'holdout-iteration.svg').exists())
+
+    async def test_perfect_initial_score_consumes_full_horizon_without_optimizer(self):
+        self.good=True
+        experiment=await self.create_run(self.config(max_iterations=30,checkpoint_iterations=[0,5,10,15,20,25,30]))
+        report=await experiment.run()
+        self.assertFalse(any(c['role'] in ('optimizer','generator') for c in self.calls))
+        self.assertTrue(all(r['iterations']==30 and r['unchanged']==30 for r in report['finals']))
+        self.assertTrue(all(r['stable_iteration']==0 for r in report['finals']))
+        self.assertTrue((self.directory/'split-42/replicate-0/dynamic/checkpoints/30.json').exists())
+
+    async def test_provider_failure_preserves_other_arm_and_resume(self):
+        experiment=await self.create_run()
+        self.fail_at='candidate_validation'
+        with self.assertRaisesRegex(RuntimeError,'interrupted'):
+            await experiment.run()
+        state=read(self.directory/'state.json')
+        self.assertFalse(state['training_frozen'])
+        self.assertEqual(state['arms']['42:0:dynamic']['status'],'trained')
+        self.assertFalse(any(c['phase']=='checkpoint_holdout' for c in self.calls))
+        report=await Experiment(self.directory,role_runner=self.fake).run()
+        self.assertEqual(report['status'],'complete')
+        ledger=collect(self.directory)
+        self.assertEqual(len(ledger),len(self.calls))
+        self.assertIsNone(totals(ledger)['cost_usd'])
+        self.assertGreater(totals(ledger)['known_cost_usd'],0)
+        self.assertTrue(any(r['attempt']==2 for r in ledger))
+
+    async def test_regression_applies_and_last_version_persists(self):
+        self.regress=True
+        experiment=await self.create_run()
+        await experiment.run()
+        root=self.directory/'split-42/replicate-0/static/checkpoints'
+        first=read(root/'1.json')
+        self.assertIn('local001',first['comparison']['regressed'])
+        self.assertEqual(first['update_status'],'applied')
+        self.assertEqual(first['version'],read(root/'3.json')['version'])
+        self.assertNotEqual(first['version'],read(root/'0.json')['version'])
+
+    async def test_zero_semantic_admissions_and_multiple_repeat_barrier(self):
+        self.reject_review=True
+        experiment=await self.create_run(self.config(split_seeds=[42,43],replicates=2,max_iterations=1,checkpoint_iterations=[0,1]))
+        result=await experiment.run()
+        self.assertEqual(len(result['finals']),8)
+        self.assertTrue(all(r['train_size']==4 for r in result['finals']))
+        self.assertTrue(all(r['iterations']==1 for r in result['finals']))
+        first_holdout=next(i for i,c in enumerate(self.calls) if c['phase']=='checkpoint_holdout')
+        self.assertFalse(any(c['phase']!='checkpoint_holdout' for c in self.calls[first_holdout:]))
+
+    def test_stability_exact_threshold_late_regression_and_incomplete(self):
+        def points(scores):
+            return [dict(iteration=i*5,score={'valid':s is not None,'accuracy':s},training={'cost_usd':i}) for i,s in enumerate(scores)]
+        self.assertEqual(stability(points([.7,.8,.8,.8]))['stable_iteration'],5)
+        self.assertIsNone(stability(points([.8,.8,.7,.8]))['stable_iteration'])
+        self.assertEqual(stability(points([.7,.7,.8]))['stability_reason'],'insufficient_subsequent_checkpoints')
+        self.assertEqual(stability(points([.8,None,.8]))['stability_status'],'incomplete')
+        self.assertEqual(stability(points([.8,.8,.8]))['training_cost_to_stability'],0)
+
+    async def test_saved_pi_result_recovers_without_new_model_call(self):
+        experiment=await self.create_run()
+        directory=self.directory/'recovery'
+        target=directory/'attempt-0001'
+        (target/'pi').mkdir(parents=True)
+        save(target/'execution.json',{'execution_id':'previous','attempt':1,'role':'agent'})
+        save(target/'pi/result.json',{'status':'completed','answer':'SELECT x FROM items','usage':{'cost':{'total':.01}}})
+        result, path=await experiment.execute('agent','same message',directory,metadata={})
+        self.assertEqual(result['execution_id'],'previous')
+        self.assertEqual(path,target)
+        self.assertEqual(len(self.calls),0)
+        self.assertEqual(len(collect(self.directory)),1)
+
+    def test_partial_turn_cost_is_unknown_with_known_subtotal(self):
+        target=self.root/'attempt'
+        target.mkdir()
+        save(target/'execution.json',{'execution_id':'partial','attempt':1,'role':'agent'})
+        save(target/'result.json',{'status':'completed'})
+        messages=[{'type':'message_end','message':{'role':'assistant','usage':{'totalTokens':10,'cost':{'total':.02}}}},
+                  {'type':'message_end','message':{'role':'assistant','usage':{'totalTokens':5}}}]
+        (target/'events.jsonl').write_text(''.join(json.dumps(m)+'\n' for m in messages))
+        value=totals(collect(self.root))
+        self.assertIsNone(value['cost_usd'])
+        self.assertEqual(value['known_cost_usd'],.02)
+        self.assertEqual(value['tokens'],15)
+        with (target/'events.jsonl').open('a') as out:
+            out.write('{"type":')
+        self.assertIsNone(totals(collect(self.root))['cost_usd'])
+
+    def test_split_and_admission_guards(self):
+        tasks=[dict(instance_id=str(i),db=str(i//2),question='q') for i in range(8)]
+        split=make_split(tasks,mode='database')
+        self.assertFalse({t['db'] for t in split['train']} & {t['db'] for t in split['holdout']})
+        with self.assertRaises(ValueError):
+            snapshot(tasks[:1],{'0':{'reference_sql':'SELECT 1'}},{'0':{'source':'synthetic','review_status':'pending_semantic_review'}})
+
+    def test_event_outbox_confirms_existing_observation_without_resending(self):
+        from sql_evolution.tracing import enqueue_event, deliver_events
+        enqueue_event(self.root,'key','iteration-summary',{'arm':'dynamic'},{'accuracy':.8})
+        client=MagicMock()
+        client.api.observations.get_many.return_value.data=[object()]
+        self.assertEqual(deliver_events(self.root,client),0)
+        client.start_as_current_observation.assert_not_called()
+        self.assertEqual(deliver_events(self.root,client),0)
+        self.assertEqual(client.api.observations.get_many.call_count,1)
+
+    def test_score_outbox_retries_stable_id_and_verifies_delivery(self):
+        row=dict(evaluation_id='id',instance_id='task',trace_id='trace',status='evaluation_error',score=None)
+        enqueue_scores(self.root,row)
+        enqueue_scores(self.root,row)
+        paths=list((self.root/'telemetry-outbox').glob('*.json'))
+        self.assertEqual(len(paths),2)
+        client=MagicMock()
+        client.api.scores.get_many.side_effect=lambda **kwargs: type('Response',(),{'data':[type('Score',(),{'id':kwargs['id']})()]})()
+        with patch('sql_evolution.tracing.export_experiments',return_value='delivered'):
+            deliver_outbox(self.root,client)
+            self.assertEqual(read(self.root/'telemetry.json')['telemetry_status'],'delivered')
+            count=client.create_score.call_count
+            deliver_outbox(self.root,client)
+            self.assertEqual(client.create_score.call_count,count)
+        self.assertTrue(all(read(p)['name']!='correctness' for p in paths))

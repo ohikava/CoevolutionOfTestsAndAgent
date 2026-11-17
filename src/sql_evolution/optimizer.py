@@ -44,8 +44,8 @@ def build_context(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int =
     cases = []
     for task in tasks:
         task_id = task["instance_id"]
-        if not task_id.startswith("local") or not task_id[5:].isdigit():
-            raise ValueError("Expected local SQLite task IDs")
+        from sql_evolution.datasets import safe_id
+        safe_id(task_id)
         directory = batch_dir / task_id
         snapshot = directory / "agent-version.json"
         if snapshot.exists() and version_hash(load_version(snapshot)) != version_hash(version):
@@ -53,9 +53,9 @@ def build_context(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int =
         trace_path = directory / "sql-tools.jsonl"
         # Bound individual tool observations, preserving whether clipping occurred.
         trace = []
-        for event in read_jsonl(trace_path) if trace_path.exists() else []:
+        for event_index, event in enumerate(read_jsonl(trace_path) if trace_path.exists() else []):
             raw = json.dumps(event.get("result"), ensure_ascii=False)
-            trace.append({"tool": event["tool"], "arguments": event.get("arguments"),
+            trace.append({"event_id": str(event_index), "result_text": raw, "total_length": len(raw), "tool": event["tool"], "arguments": event.get("arguments"),
                           "isError": event.get("isError"), "result_excerpt": raw[:8000],
                           "excerpt_truncated": len(raw) > 8000})
         result_path = directory / "result.json"
@@ -68,7 +68,8 @@ def build_context(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int =
                       "evaluation": evaluation, "solver_status": result.get("status"),
                       "solver_error": result.get("error"),
                       "submitted_sql": submission.read_text() if submission.exists() else None,
-                      "trace": trace})
+                      "trace": trace, "trace_status": "available" if trace_path.exists() else "missing",
+                      "provenance": json.loads((batch_dir / "provenance.json").read_text()).get(task_id) if (batch_dir / "provenance.json").exists() else {"source": "original"}})
     context = {"version": version, "cases": cases,
                "max_tool_calls": max_tool_calls, "max_turns": max_turns}
     validate_context(context)

@@ -2,6 +2,7 @@
 
 import io
 import json
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
@@ -21,6 +22,16 @@ class SampleTests(unittest.IsolatedAsyncioTestCase):
                            external_knowledge='guide.md' if i == 1 else None) for i in range(1, 5)]
         rows = self.tasks + [dict(instance_id='bq001', db='cloud')]
         (self.data / 'spider2-lite.jsonl').write_text('\n'.join(json.dumps(t) for t in rows))
+        (self.data / 'resource/databases').mkdir()
+        with sqlite3.connect(self.data / 'resource/databases/demo.sqlite') as conn:
+            conn.execute('CREATE TABLE items(id INTEGER)')
+        gold = self.data / 'evaluation_suite/gold'
+        (gold / 'exec_result').mkdir(parents=True)
+        (gold / 'spider2lite_eval.jsonl').write_text('\n'.join(json.dumps(
+            dict(instance_id=t['instance_id'], condition_cols=[], ignore_order=True))
+            for t in self.tasks))
+        for task in self.tasks:
+            (gold / 'exec_result' / f"{task['instance_id']}.csv").write_text('answer\n2\n')
 
     def tearDown(self):
         self.temp.cleanup()
@@ -70,7 +81,9 @@ class SampleTests(unittest.IsolatedAsyncioTestCase):
                                       output_dir=self.root / 'batch')
         self.assertEqual(result['statuses'], {'error': 1, 'completed': 1})
         self.assertEqual(result['total_tokens'], 17)
-        self.assertFalse(result['correctness_evaluated'])
+        self.assertTrue(result['correctness_evaluated'])
+        self.assertEqual(result['evaluation']['accuracy'], 0.5)
+        self.assertEqual(result['evaluation']['statuses'], {'missing_submission': 1, 'correct': 1})
         self.assertEqual((self.root / 'batch/submissions/local002.sql').read_text(), 'SELECT 2\n')
         records = (self.root / 'batch/results.jsonl').read_text().splitlines()
         self.assertEqual(len(records), 2)

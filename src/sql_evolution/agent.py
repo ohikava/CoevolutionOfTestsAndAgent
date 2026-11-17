@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DEFAULT_DATA
+from sql_evolution.evaluation import Evaluator, summarize
 
 
 def validate_sql_context(context: dict) -> None:
@@ -77,7 +78,11 @@ async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http:
     messages = [task_message(t, data_dir) +
                 f"\n\nBudget: {max_tool_calls} tool calls, {max_turns} assistant turns."
                 for t in tasks]
+    evaluator = None
     if not dry_run:
+        evaluator = Evaluator(data_dir)
+        for task in tasks:
+            evaluator.references(task["instance_id"])
         import os
         if not os.environ.get("OPENROUTER_API_KEY"):
             raise ValueError("Set OPENROUTER_API_KEY (use uv run --env-file .env)")
@@ -122,6 +127,13 @@ async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http:
                     if (task_dir / "result.json").is_file():
                         record.update(json.loads((task_dir / "result.json").read_text()))
                     record.update(status="error", error=str(exc) or type(exc).__name__)
+                evaluation = evaluator.evaluate(task_id, record.get("answer")
+                    if record["status"] == "completed" else None)
+                record["evaluation"] = evaluation
+                with (batch_dir / "evaluation.jsonl").open("a") as output:
+                    output.write(json.dumps(evaluation, ensure_ascii=False) + "\n")
+                if task_dir.is_dir():
+                    (task_dir / "evaluation.json").write_text(json.dumps(evaluation, indent=2))
                 print(f"  {record['status']}" + (f": {record['error']}" if 'error' in record else ''), flush=True)
             results.append(record)
             with (batch_dir / "results.jsonl").open("a") as output:
@@ -129,7 +141,12 @@ async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http:
     finally:
         summary["finished"] = len(results)
         summary["statuses"] = dict(Counter(r["status"] for r in results))
-        summary["correctness_evaluated"] = False
+        evaluations = [r["evaluation"] for r in results if "evaluation" in r]
+        scoring = summarize(evaluations)
+        summary["correctness_evaluated"] = scoring["correctness_evaluated"]
+        if not dry_run:
+            summary["evaluation"] = scoring
+            (batch_dir / "evaluation-summary.json").write_text(json.dumps(scoring, indent=2))
         summary["total_tokens"] = sum(r.get("usage", {}).get("totalTokens", 0) for r in results)
         summary["cost_usd"] = sum(r.get("usage", {}).get("cost", {}).get("total", 0) for r in results)
         (batch_dir / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -156,7 +173,7 @@ def main():
             ids=args.ids, seed=args.seed, max_tool_calls=args.max_tool_calls,
             max_turns=args.max_turns, dry_run=args.dry_run, langfuse=args.langfuse))
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        if result["statuses"].get("error"):
+        if result["statuses"].get("error") or (not args.dry_run and not result["correctness_evaluated"]):
             sys.exit(1)
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

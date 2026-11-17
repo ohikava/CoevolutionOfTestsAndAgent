@@ -497,3 +497,16 @@ Offline protocol verification, including a real owned SQL subprocess and fake LL
 ```bash
 uv run --locked python -m unittest discover -s tests -q
 ```
+
+The comparison runner prints a progress table at batch start, after every five newly
+processed questions, at batch completion and on interruption. The table shows both
+arms in the current split/repeat: batch, processed, total, remaining and correct.
+Restored/cached evaluations count toward progress without being counted as new calls.
+For an already running process, a separate read-only watcher provides the same view:
+
+```bash
+uv run --locked python -m sql_evolution.progress runs/comparison-EXPERIMENT_ID --watch
+```
+
+The watcher prints after five additional saved evaluations or a batch transition;
+use `--every N` to change the interval, or omit `--watch` for a single snapshot.

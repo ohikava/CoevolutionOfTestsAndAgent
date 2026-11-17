@@ -6,6 +6,7 @@ from sql_evolution import agent
 from sql_evolution.artifacts import version_hash
 from sql_evolution.datasets import digest, read, save, solver_task, safe_id
 from sql_evolution.evaluation import Evaluator
+from sql_evolution.progress import log_progress
 from sql_evolution.loop import SYNTHETIC_METRIC, compare_rows
 
 
@@ -56,6 +57,12 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
                 raise ValueError('Truncated reference')
         else:
             evaluator.references(i)
+    metadata = metadata or {}
+    label = (f"split={metadata.get('split_seed', '?')} repeat={metadata.get('replicate_id', '?')} "
+             f"iteration={metadata.get('iteration', '?')} phase={metadata.get('phase', output_dir.name)}")
+    log_progress(output_dir, label=label + ' — начало')
+    processed = 0
+    last_logged = -1
     records = []
     for task in tasks:
         i = task['instance_id']
@@ -86,9 +93,13 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
         context = dict(db=task['db'], url=service_url, max_tool_calls=max_tool_calls, max_turns=max_turns)
         agent.validate_sql_context(context)
         # execute allocates a new attempt directory; failed executions stay auditable.
-        result, execution_dir = await execute('agent', message, directory, metadata={**(metadata or {}),
-            'task_id': i, 'task_source': provenance[i]['source'], 'metric_version': SYNTHETIC_METRIC if i in gold else 'spider2-lite-column-v1', 'agent_version': version_hash(agent_version)},
-            sql_context=context, agent_version=agent_version, langfuse=langfuse)
+        try:
+            result, execution_dir = await execute('agent', message, directory, metadata={**(metadata or {}),
+                'task_id': i, 'task_source': provenance[i]['source'], 'metric_version': SYNTHETIC_METRIC if i in gold else 'spider2-lite-column-v1', 'agent_version': version_hash(agent_version)},
+                sql_context=context, agent_version=agent_version, langfuse=langfuse)
+        except BaseException:
+            log_progress(output_dir, label=label + ' — прервано')
+            raise
         directory.mkdir(exist_ok=True)
         (directory/'input.txt').write_text(message)
         for filename in ('sql-tools.jsonl', 'result.json'):
@@ -118,8 +129,14 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
         from sql_evolution.tracing import enqueue_scores
         enqueue_scores(output_dir, record)
         records.append(record)
+        processed += 1
+        if processed % 5 == 0 or record['score'] is None:
+            log_progress(output_dir, label=label)
+            last_logged = len(records)
         if record['score'] is None:
             raise RuntimeError('Evaluation infrastructure error: ' + i)
+    if last_logged != len(records):
+        log_progress(output_dir, label=label + ' — завершено')
     for filename, values in [('evaluation.jsonl', records), ('results.jsonl', records)]:
         (output_dir/filename).write_text(''.join(json.dumps(r, ensure_ascii=False)+'\n' for r in values))
     result = summary(records, provenance)

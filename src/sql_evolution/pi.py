@@ -32,7 +32,8 @@ def sum_usage(messages: list[dict]) -> dict:
 
 
 def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
-            agent_version: dict | None = None, optimizer_context: dict | None = None) -> tuple[list[str], dict[str, str], dict]:
+            agent_version: dict | None = None, optimizer_context: dict | None = None,
+            generator_context: dict | None = None) -> tuple[list[str], dict[str, str], dict]:
     """Snapshot instructions and build an isolated Pi command."""
     if sql_context is not None:
         if role != "agent":
@@ -43,6 +44,11 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
         raise ValueError("Only the solver may load an agent version")
     if optimizer_context is not None and (role != "optimizer" or sql_context is not None):
         raise ValueError("Optimizer tools are exclusive to the optimizer")
+    if generator_context is not None:
+        if role != "generator" or sql_context is not None or optimizer_context is not None:
+            raise ValueError("Generator tools are exclusive to the generator")
+        from sql_evolution.generator import validate_context
+        validate_context(generator_context)
     config = tomllib.loads((ROOT / ".pi/roles.toml").read_text())
     profile = config["roles"][role]
     runtime = config["runtime"]
@@ -103,11 +109,19 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
         command += ["--no-builtin-tools", "--tools",
                     "read_case,update_prompt,upsert_skill,delete_skill,update_tool_description,finish_optimization",
                     "--extension", str(extension)]
+    if generator_context is not None:
+        (run_dir / "generator-context.json").write_text(json.dumps(generator_context, ensure_ascii=False))
+        extension = run_dir / "generator-tools.mjs"
+        shutil.copyfile(ROOT / ".pi/generator-tools.mjs", extension)
+        command.remove("--no-tools")
+        command += ["--no-builtin-tools", "--tools",
+                    "read_case,get_schema,execute_sql,add_case,finish_generation",
+                    "--extension", str(extension)]
     version = json.loads((ROOT / "package.json").read_text())["dependencies"]
     manifest = {"role": role, "runtime": runtime, "packages": version,
                 "system_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                 "created_at": datetime.now(timezone.utc).isoformat()}
-    if optimizer_context is not None:
+    if optimizer_context is not None or generator_context is not None:
         manifest["extension_sha256"] = hashlib.sha256(extension.read_bytes()).hexdigest()
     if role == "agent":
         from sql_evolution.artifacts import version_hash
@@ -122,7 +136,8 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
 async def run_role(role: str, message: str | None = None, *,
                    check: bool = False, langfuse: bool = False,
                    sql_context: dict | None = None, run_dir: Path | None = None,
-                   agent_version: dict | None = None, optimizer_context: dict | None = None) -> dict:
+                   agent_version: dict | None = None, optimizer_context: dict | None = None,
+                   generator_context: dict | None = None) -> dict:
     """Run one role or check RPC without making an LLM request.
 
     Input must contain only the data this role is allowed to see. Results,
@@ -137,10 +152,13 @@ async def run_role(role: str, message: str | None = None, *,
     run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{role}-{uuid4().hex[:8]}"
     run_dir = (run_dir or ROOT / "runs" / run_id).resolve()
     command, env, manifest = prepare(role, run_dir, sql_context=sql_context,
-                                     agent_version=agent_version, optimizer_context=optimizer_context)
+                                     agent_version=agent_version, optimizer_context=optimizer_context,
+                                     generator_context=generator_context)
     execution_limits = {"max_turns": sql_context["max_turns"]} if sql_context else {}
     if optimizer_context:
         execution_limits = {"max_turns": optimizer_context["max_turns"]}
+    if generator_context:
+        execution_limits = {"max_turns": generator_context["max_turns"]}
     from sql_evolution.tracing import tracing_client
 
     result = {"role": role, "run_id": run_id, "run_dir": str(run_dir),
@@ -229,6 +247,11 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                                 "update_tool_description", "finish_optimization"}
                     if not ready.exists() or set(json.loads(ready.read_text())["tools"]) != expected:
                         raise RuntimeError("Pi did not activate exactly the optimizer tools")
+                if (run_dir / "generator-context.json").exists():
+                    ready = run_dir / "generator-tools-ready.json"
+                    expected = {"read_case", "get_schema", "execute_sql", "add_case", "finish_generation"}
+                    if not ready.exists() or set(json.loads(ready.read_text())["tools"]) != expected:
+                        raise RuntimeError("Pi did not activate exactly the generator tools")
                 if check:
                     return {"status": "ready", "model": state["model"]["id"]}
                 await send({"id": "prompt", "type": "prompt", "message": message})
@@ -270,6 +293,11 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                     completion = run_dir / "optimization.json"
                     if not completion.exists():
                         raise RuntimeError("Optimizer finished without finish_optimization")
+                    answer = completion.read_text()
+                if (run_dir / "generator-context.json").exists():
+                    completion = run_dir / "generation.json"
+                    if not completion.exists() or not (run_dir / "candidates.json").exists():
+                        raise RuntimeError("Generator finished without finish_generation")
                     answer = completion.read_text()
                 if not answer.strip():
                     raise RuntimeError("Pi completed without a text answer")

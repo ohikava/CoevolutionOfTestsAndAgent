@@ -1,0 +1,192 @@
+"""Generator boundaries and actual Pi/HTTP tools, without model requests."""
+import asyncio
+import copy
+from functools import partial
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from sql_evolution.artifacts import current_version, version_hash
+from sql_evolution.generator import build_context, generate, validate_candidates
+from sql_evolution.pi import ROOT, prepare, run_role
+from sql_evolution.sql_server import DatabaseService, Handler
+
+
+class GeneratorTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.data = self.root / 'data'
+        dbs = self.data / 'resource/databases'
+        dbs.mkdir(parents=True)
+        with sqlite3.connect(dbs / 'demo.sqlite') as db:
+            db.executescript('CREATE TABLE items(category TEXT, amount INT);'
+                             "INSERT INTO items VALUES ('a', 1), ('a', 2), ('b', 3), ('b', NULL);")
+        task = {'instance_id': 'local001', 'db': 'demo', 'question': 'Original question'}
+        (self.data / 'spider2-lite.jsonl').write_text(json.dumps(task) + '\n')
+        self.opt = self.root / 'optimization'
+        (self.opt / 'optimizer').mkdir(parents=True)
+        version = current_version(ROOT)
+        candidate = copy.deepcopy(version)
+        candidate['prompt'] += '\nPreserve duplicate values and NULL semantics.'
+        context = {'version': version, 'cases': [{**task, 'input': 'Development task',
+            'evaluation': {'score': 0}, 'trace': []}], 'max_tool_calls': 30, 'max_turns': 16}
+        (self.opt / 'context.json').write_text(json.dumps(context))
+        (self.opt / 'candidate.json').write_text(json.dumps(candidate))
+        (self.opt / 'optimizer/optimization.json').write_text(json.dumps({
+            'diagnosis': 'Lost duplicates', 'expected_effect': 'Preserve duplicates', 'evidence_ids': ['local001']}))
+        (self.opt / 'report.json').write_text(json.dumps({'status': 'accepted', 'gate': {'accepted': True},
+            'parent_sha256': version_hash(version), 'candidate_sha256': version_hash(candidate)}))
+        self.context = build_context(self.opt, data_dir=self.data, count=1)
+        self.case = {'db': 'demo', 'question': 'Return each category once per item, including duplicates.',
+            'reference_sql': 'SELECT category FROM items',
+            'counterexample_sql': 'SELECT DISTINCT category FROM items',
+            'parent_failure_ids': ['local001'], 'targeted_change': 'Preserve duplicates',
+            'failure_hypothesis': 'Uses DISTINCT even when multiplicity matters',
+            'reference_explanation': 'Each item contributes its category without deduplication', 'difficulty': 'easy'}
+
+    async def test_independent_validation_rejects_bad_candidates(self):
+        service = DatabaseService(self.data)
+        self.assertEqual(validate_candidates([self.case], self.context, service)[0]['validation_status'],
+                         'pending_semantic_review')
+        for changes in ({'question': ' ORIGINAL question! '}, {'parent_failure_ids': ['secret']},
+                        {'db': '../escape'}, {'reference_sql': 'DELETE FROM items'},
+                        {'reference_sql': 'SELECT category FROM items WHERE 0'},
+                        {'counterexample_sql': 'SELECT category FROM items ORDER BY category DESC'},
+                        {'reference_sql': 'WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1001) SELECT x FROM n'}):
+            with self.subTest(changes=changes), self.assertRaises((ValueError, sqlite3.Error)):
+                validate_candidates([{**self.case, **changes}], self.context, service)
+        with sqlite3.connect(service.paths['demo']) as db:
+            db.execute("INSERT INTO items VALUES ('c',4)")
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            validate_candidates([self.case], self.context, service)
+
+    async def test_source_gate_hashes_and_evidence(self):
+        path = self.opt / 'report.json'
+        report = json.loads(path.read_text())
+        for changes in ({'status': 'rejected'}, {'candidate_sha256': 'wrong'}):
+            path.write_text(json.dumps({**report, **changes}))
+            with self.assertRaises(ValueError):
+                build_context(self.opt, data_dir=self.data)
+        path.write_text(json.dumps(report))
+        (self.opt / 'optimizer/optimization.json').write_text(json.dumps({'evidence_ids': ['holdout']}))
+        with self.assertRaisesRegex(ValueError, 'evidence'):
+            build_context(self.opt, data_dir=self.data)
+
+    async def test_actual_pi_activation_and_role_isolation(self):
+        result = await run_role('generator', check=True, run_dir=self.root / 'rpc', generator_context=self.context)
+        self.assertEqual(result['status'], 'ready')
+        ready = json.loads((self.root / 'rpc/generator-tools-ready.json').read_text())
+        self.assertEqual(set(ready['tools']), {'read_case', 'get_schema', 'execute_sql', 'add_case', 'finish_generation'})
+        for role in ('agent', 'optimizer'):
+            with self.assertRaises(ValueError):
+                prepare(role, self.root / role, generator_context=self.context)
+
+    async def test_actual_extension_checks_and_submits_over_http(self):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), partial(Handler, service=DatabaseService(self.data)))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        context = {**self.context, 'url': f'http://127.0.0.1:{server.server_port}'}
+        (self.root / 'generator-context.json').write_text(json.dumps(context))
+        (self.root / 'input-case.json').write_text(json.dumps(self.case))
+        script = r'''
+import {readFileSync} from 'node:fs';
+const {default: extension} = await import(process.argv[1]);
+const tools = new Map(); let active = [];
+extension({registerTool: t => tools.set(t.name,t), setActiveTools: n => {active=n;},
+  getActiveTools: () => active, on: (e,f) => {if(e==='session_start') f();}});
+const call = (n,a) => tools.get(n).execute('id',a);
+const c = JSON.parse(readFileSync('input-case.json','utf8'));
+const early = await call('finish_generation',{});
+const unknown = await call('get_schema',{db:'outside'});
+const write = await call('execute_sql',{db:'demo',sql:'DELETE FROM items'});
+const equal = await call('add_case',{...c,counterexample_sql:c.reference_sql});
+const parent = await call('add_case',{...c,parent_failure_ids:['holdout']});
+const [ok, duplicate] = await Promise.all([call('add_case',c),call('add_case',c)]);
+const done = await call('finish_generation',{});
+const late = await call('execute_sql',{db:'demo',sql:'SELECT 1'});
+console.log(JSON.stringify({early,unknown,write,equal,parent,ok,duplicate,done,late}));
+'''
+        process = await asyncio.create_subprocess_exec(
+            str(ROOT / 'node_modules/node/bin/node'), '--input-type=module', '-e', script,
+            str(ROOT / '.pi/generator-tools.mjs'), cwd=self.root,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = await process.communicate()
+        self.assertEqual(process.returncode, 0, stderr.decode())
+        result = json.loads(stdout)
+        for name in ('early', 'unknown', 'write', 'equal', 'parent', 'duplicate', 'late'):
+            self.assertTrue(result[name]['isError'], name)
+        self.assertFalse(result['ok']['isError'])
+        self.assertTrue(result['done']['terminate'])
+        validate_candidates(json.loads((self.root / 'candidates.json').read_text()), context, DatabaseService(self.data))
+
+    async def test_exploration_quota_requires_saving_before_more_probes(self):
+        (self.root / 'generator-context.json').write_text(json.dumps(self.context))
+        (self.root / 'input-case.json').write_text(json.dumps(self.case))
+        script = r'''
+import {readFileSync} from 'node:fs';
+const {default: extension} = await import(process.argv[1]);
+const tools = new Map(); let active = [];
+extension({registerTool:t=>tools.set(t.name,t),setActiveTools:n=>{active=n;},
+  getActiveTools:()=>active,on:(e,f)=>{if(e==='session_start')f();}});
+const call=(n,a)=>tools.get(n).execute('id',a);
+for(let i=0;i<8;i++) await call('read_case',{instance_id:'local001'});
+const blocked=await call('get_schema',{db:'demo'});
+globalThis.fetch=async (_url,options)=>{
+ const sql=JSON.parse(options.body).sql;
+ const rows=sql.includes('DISTINCT')?[['a'],['b']]:[['a'],['a'],['b'],['b']];
+ return {ok:true,json:async()=>({columns:['category'],rows,truncated:false,row_count:rows.length})};
+};
+const c=JSON.parse(readFileSync('input-case.json','utf8'));
+const saved=await call('add_case',c);
+console.log(JSON.stringify({blocked,saved}));
+'''
+        process = await asyncio.create_subprocess_exec(
+            str(ROOT / 'node_modules/node/bin/node'), '--input-type=module', '-e', script,
+            str(ROOT / '.pi/generator-tools.mjs'), cwd=self.root,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = await process.communicate()
+        self.assertEqual(process.returncode, 0, stderr.decode())
+        result = json.loads(stdout)
+        self.assertTrue(result['blocked']['isError'])
+        self.assertIn('quota', result['blocked']['details']['error'])
+        self.assertFalse(result['saved']['isError'])
+        self.assertEqual(result['saved']['details']['budget']['exploration_calls_before_save'], 8)
+
+    async def test_focus_only_selected_failures_without_touching_source(self):
+        report = await generate(self.opt, data_dir=self.data, count=1, dry_run=True,
+                                focus_ids=['local001'], output_dir=self.root / 'focused')
+        context = json.loads((self.root / 'focused/context.json').read_text())
+        self.assertEqual(report['focus_ids'], ['local001'])
+        self.assertEqual(context['optimization']['evidence_ids'], ['local001'])
+        self.assertEqual(context['databases'], ['demo'])
+        with self.assertRaises(ValueError):
+            await generate(self.opt, data_dir=self.data, count=1, dry_run=True,
+                           focus_ids=['holdout'], output_dir=self.root / 'bad-focus')
+
+    async def test_dry_run_and_output_separation(self):
+        with patch('sql_evolution.generator.run_role', new_callable=AsyncMock) as role:
+            report = await generate(self.opt, data_dir=self.data, count=1, dry_run=True, output_dir=self.root / 'dry')
+            self.assertEqual(report['status'], 'prepared')
+            role.assert_not_awaited()
+        async def propose(role, message, *, run_dir, generator_context, langfuse):
+            self.assertIn('Preserve duplicate', message)
+            run_dir.mkdir()
+            (run_dir / 'candidates.json').write_text(json.dumps([self.case]))
+            return {'usage': {'totalTokens': 10}}
+        with patch('sql_evolution.generator.run_role', side_effect=propose):
+            report = await generate(self.opt, data_dir=self.data, count=1, output_dir=self.root / 'gen')
+        self.assertEqual(report['status'], 'pending_semantic_review')
+        tasks = json.loads((self.root / 'gen/tasks.json').read_text())
+        self.assertEqual(set(tasks[0]), {'instance_id', 'db', 'question'})
+        self.assertNotIn('reference_sql', json.dumps(tasks))
+        self.assertTrue((self.root / 'gen/references.json').exists())

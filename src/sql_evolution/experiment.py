@@ -37,7 +37,7 @@ DEFAULTS = dict(arms=['static', 'dynamic'], split_seeds=[42], replicates=3,
     target_operator='>=', min_stable_checkpoints=3, generated_per_iteration=3,
     update_policy='always_valid', max_tool_calls=20, max_turns=12,
     generation_max_tool_calls=40, generation_max_turns=20, reviewer_attempts=2,
-    generation_attempts=1, failure_policy='continue', recovery_wait_seconds=30.0, static_workers=4, dynamic_workers=4,
+    generation_attempts=1, candidate_repair_attempts=2, failure_policy='continue', recovery_wait_seconds=30.0, static_workers=4, dynamic_workers=4,
     rate_limit_max_attempts=10, rate_limit_wait_seconds=30.0, rate_limit_max_wait_seconds=300.0, network_max_attempts=3, network_retry_delay_seconds=2.0, logging_mode='metadata', semantic_validation_policy='independent_sql')
 
 
@@ -60,6 +60,8 @@ def configuration(path):
     delay = cfg['network_retry_delay_seconds']
     if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
         raise ValueError('network_retry_delay_seconds must be between 0 and 60')
+    if type(cfg['candidate_repair_attempts']) is not int or not 0 <= cfg['candidate_repair_attempts'] <= 10:
+        raise ValueError('candidate_repair_attempts must be between 0 and 10')
     if cfg['failure_policy'] not in ('continue', 'strict'):
         raise ValueError('failure_policy must be continue or strict')
     recovery_wait = cfg['recovery_wait_seconds']
@@ -103,6 +105,7 @@ RUNNER_UPGRADE_FILES = {str((ROOT/'src/sql_evolution'/name).resolve()) for name 
 RUNNER_UPGRADE_FILES.add(str((ROOT/'.pi/optimizer-tools.mjs').resolve()))
 RUNNER_UPGRADE_FILES.add(str((ROOT/'.pi/generator-tools.mjs').resolve()))
 RUNNER_UPGRADE_FILES.add(str((ROOT/'src/sql_evolution/reporting.py').resolve()))
+RUNNER_UPGRADE_FILES.update(str((ROOT/'src/sql_evolution'/name).resolve()) for name in ('tracing.py','telemetry.py'))
 
 
 def resume_fingerprint(directory, manifest):
@@ -143,6 +146,8 @@ def upgrade_runner(directory):
                           'rate_limit_max_attempts':10,'rate_limit_wait_seconds':30.0,'rate_limit_max_wait_seconds':300.0},
         'worker_defaults':{'static':4,'dynamic':4},
         'failure_policy':'continue', 'recovery_wait_seconds':30.0,
+        'telemetry_delivery':'detached_process_with_local_span_spool',
+        'candidate_repair_attempts':2,'reviewer_403_policy':'retry_same_request',
         'generator_recovery_policy':{'salvage_partial':True,'require_semantic_admission':True,'allow_empty':True},
         'optimizer_recovery_policy':{'candidate':'last_structurally_valid','missing_diagnosis':None},
         'optimizer_completion_policy':{'max_reminders':2,'max_extra_turns':2,'reserved_tool_calls':3,
@@ -229,7 +234,6 @@ class Experiment:
         self.state = read(self.root/'state.json')
         from sql_evolution.retries import RateLimitGate
         self.rate_limit_gate = RateLimitGate()
-        self.telemetry_lock = asyncio.Lock()
         self.workers = {arm: override if override is not None else self.cfg.get(f'{arm}_workers', 4)
                         for arm, override in [('static',static_workers),('dynamic',dynamic_workers)]}
         if any(type(n) is not int or not 1 <= n <= 64 for n in self.workers.values()):
@@ -279,7 +283,7 @@ class Experiment:
             self.commit()
 
     async def execute(self, role, message, directory, *, metadata, **kwargs):
-        from sql_evolution.retries import transient_error, rate_limited, retry_after_seconds
+        from sql_evolution.retries import transient_error, rate_limited, retry_after_seconds, forbidden_error
         maximum = self.cfg.get('network_max_attempts', 3)
         delay = self.cfg.get('network_retry_delay_seconds', 2.0)
         rate_maximum = self.cfg.get('rate_limit_max_attempts', 10)
@@ -309,6 +313,18 @@ class Experiment:
                 return outcome
             except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
                 who = f"{metadata.get('arm', role)} {metadata.get('task_id') or metadata.get('phase', role)}"
+                if forbidden_error(exc):
+                    print(f"[retry] HTTP 403: {who}; retrying the SAME request, "
+                          f"attempt {network_attempt}/{maximum}",flush=True)
+                    if network_attempt >= maximum:
+                        if not self.resilient:
+                            raise
+                        await self.recovery_wait(exc,metadata,directory)
+                        network_attempt = 1
+                    else:
+                        await asyncio.sleep(min(60,delay * 2 ** (network_attempt - 1)))
+                        network_attempt += 1
+                    continue
                 if rate_limited(exc):
                     retry_after = retry_after_seconds(exc)
                     pause = max(retry_after or 0, min(rate_cap, rate_base * 2 ** (rate_attempt - 1)))
@@ -435,6 +451,132 @@ class Experiment:
         return totals([r for r in collect(self.root) if all(r.get(k)==meta[k] for k in ('split_seed','replicate_id','arm'))
                        and r.get('phase') != 'checkpoint_holdout'])
 
+    async def review_candidate(self, candidate, context, directory, meta, service, stage_errors):
+        """A rejection is repair feedback; provider 403s never become content decisions."""
+        from sql_evolution.retries import forbidden_error
+        key = digest(candidate)
+        path = directory/f'review-{key}.json'
+        if path.exists():
+            cached = read(path)
+            transport_403 = cached.get('reason','').startswith('reviewer_failed:') and forbidden_error(RuntimeError(cached.get('reason','')))
+            if not transport_403:
+                return cached
+            save(directory/'review-history'/f'{key}-legacy-403.json',cached)
+        decision = {'question':candidate.get('question','') if isinstance(candidate,dict) else '',
+                    'status':'rejected'}
+        try:
+            checked = validate_candidates([candidate],{**context,'count':1},service)[0]
+            decision['stages'] = ['execution_checked']
+            payload = {**candidate,'schema':service.schema(candidate['db'])}
+            for retry in range(self.cfg['reviewer_attempts']):
+                try:
+                    response,_ = await self.execute('reviewer',json.dumps(payload,ensure_ascii=False),
+                        directory/f'reviewer-{key}-{retry}',metadata={**meta,'phase':'semantic_validation'},langfuse=self.langfuse)
+                except RoleExecutionError as exc:
+                    if not self.resilient:
+                        raise
+                    stage_errors.append(self.phase_failure('reviewer',exc,directory/f'reviewer-failure-{key}-{retry}.json'))
+                    decision['reason'] = 'reviewer_failed: ' + str(exc)
+                    continue
+                try:
+                    review = json.loads(response['answer'].strip().removeprefix('```json').removesuffix('```'))
+                    if type(review.get('approved')) is not bool or not isinstance(review.get('reason'),str):
+                        raise ValueError('Invalid reviewer decision')
+                    independent = service.query(candidate['db'],review['independent_sql'],1000,10)
+                    from sql_evolution.loop import compare_rows
+                    matches = compare_rows(independent,checked['reference_execution'])
+                    stable = compare_rows(checked['reference_execution'],service.query(candidate['db'],candidate['reference_sql'],1000,10))
+                    approved = review['approved'] and matches and stable
+                    codes = ([] if review['approved'] else ['reviewer_rejected'])
+                    if not matches:
+                        codes.append('independent_sql_result_mismatch')
+                    if not stable:
+                        codes.append('unstable_reference_execution')
+                    reason = review['reason']
+                    if codes and review['approved']:
+                        reason = ', '.join(codes) + '; reviewer explanation: ' + reason
+                    decision.update(status='admitted' if approved else 'rejected',review=review,reason=reason,
+                        independent_result_matches_reference=matches,reference_execution_stable=stable,
+                        rejection_codes=codes,stages=['execution_checked','semantic_checked'])
+                    break
+                except (ValueError,KeyError,TypeError,sqlite3.Error) as exc:
+                    decision['reason'] = str(exc)
+        except (ValueError,KeyError,TypeError,sqlite3.Error) as exc:
+            decision['reason'] = str(exc)
+        save(path,decision)
+        return decision
+
+    async def repair_candidate(self,candidate,decision,context,directory,meta,service,stage_errors,fixed_questions):
+        """Bounded author revision with durable feedback and independent re-review."""
+        origin = digest(candidate)
+        own_questions = set()
+        history = []
+        for attempt in range(self.cfg.get('candidate_repair_attempts',2)):
+            if decision['status'] == 'admitted':
+                break
+            repair_dir = directory/'repairs'/origin/f'{attempt+1}'
+            result_path = repair_dir/'repair-result.json'
+            if result_path.exists():
+                saved = read(result_path)
+                candidate,decision = saved['candidate'],saved['decision']
+                history.append(saved['summary'])
+                continue
+            question = candidate.get('question','') if isinstance(candidate,dict) else ''
+            own_key = question_key(question)
+            own_questions.add(own_key)
+            existing = [q for q in context['existing_questions']
+                        if question_key(q) not in own_questions or question_key(q) in fixed_questions]
+            feedback = {'rejected_candidate':candidate,'rejection':decision,'repair_attempt':attempt+1,
+                'instruction':'Correct the concrete defects in the question, reference SQL, or counterexample. '
+                    'Preserve the intended skill and allowed parent database. You may retain the question text '
+                    'if only SQL is wrong. Address inconsistent reviewer feedback explicitly; admission still '
+                    'requires a new independent review. Submit exactly one corrected case with add_case and finish_generation.'}
+            feedback['allowed_parent_failures'] = [{'instance_id':c['instance_id'],'db':c['db']}
+                for c in context['cases'] if c['evaluation']['score']==0]
+            repair_context = {**context,'count':1,'allow_partial':True,'existing_questions':existing,
+                              'repair_feedback':feedback}
+            save(repair_dir/'feedback.json',feedback)
+            print(f"[repair] returning rejected candidate to generator ({attempt+1}/"
+                  f"{self.cfg.get('candidate_repair_attempts',2)}): {decision.get('reason','invalid candidate')}",flush=True)
+            source_path = repair_dir/'source.json'
+            if source_path.exists():
+                target = Path(read(source_path)['artifact_path'])
+            else:
+                try:
+                    _,target = await self.execute('generator','Repair this rejected development task. '
+                        'Preserve the intended task; resolve the reported defect. Use add_case to save the corrected version '
+                        'and finish_generation to submit it.\n'+
+                        json.dumps(feedback,ensure_ascii=False),repair_dir/'generator',
+                        metadata={**meta,'phase':'generation_repair','repair_attempt':attempt+1},
+                        generator_context=repair_context,langfuse=self.langfuse)
+                except RoleExecutionError as exc:
+                    if not self.resilient:
+                        raise
+                    target = exc.directory
+                    stage_errors.append(self.phase_failure('generator_repair',exc,repair_dir/'failure.json'))
+                save(source_path,{'artifact_path':str(target)})
+            path = target/'candidates.json'
+            if not path.exists():
+                path = target/'pi/candidates.json'
+            try:
+                revised = read(path) if path.exists() else []
+                if not isinstance(revised,list) or len(revised) != 1:
+                    raise ValueError('Repair generator must save exactly one corrected candidate')
+                if digest(revised[0]) == digest(candidate):
+                    raise ValueError('Repair returned the unchanged rejected candidate; address the rejection')
+                new_candidate = revised[0]
+                new_decision = await self.review_candidate(new_candidate,repair_context,directory,meta,service,stage_errors)
+            except (ValueError,KeyError,TypeError,OSError) as exc:
+                new_candidate = candidate
+                new_decision = {'question':question,'status':'rejected','reason':str(exc)}
+            entry = {'attempt':attempt+1,'before_sha256':digest(candidate),'after_sha256':digest(new_candidate),
+                     'reason_before':decision.get('reason'),'status':new_decision['status'],
+                     'reason_after':new_decision.get('reason'),'artifact_path':str(repair_dir)}
+            candidate,decision = new_candidate,new_decision
+            save(result_path,{'candidate':candidate,'decision':decision,'summary':entry})
+            history.append(entry)
+        return candidate,decision,history
+
     async def generation(self, context, version, directory, meta, dataset, iteration):
         finished = directory/'admission.json'
         if finished.exists():
@@ -487,50 +629,21 @@ class Experiment:
                 stage_errors.append(self.phase_failure('generator_artifacts',exc,attempt_dir/'artifact-failure.json'))
                 candidates = []
             for n, candidate in enumerate(candidates):
-                if not isinstance(candidate,dict) or not isinstance(candidate.get('question'),str):
-                    rejected.append({'status':'rejected','reason':'invalid_candidate_shape'})
-                    continue
-                key = digest(candidate)
-                review_path = directory/f'review-{key}.json'
-                if question_key(candidate.get('question', '')) in seen:
-                    rejected.append({'question':candidate.get('question',''), 'status':'rejected','reason':'duplicate_accumulated_train_or_generation'})
-                    continue
-                seen.add(question_key(candidate.get('question','')))
-                if review_path.exists():
-                    decision = read(review_path)
+                original_key = digest(candidate)
+                question = candidate.get('question','') if isinstance(candidate,dict) else ''
+                if question_key(question) in seen:
+                    decision = {'question':question,'status':'rejected','reason':'duplicate_accumulated_train_or_generation'}
                 else:
-                    decision = {'question':candidate.get('question',''), 'status':'rejected'}
-                    try:
-                        checked = validate_candidates([candidate], {**context,'count':1}, service)[0]
-                        decision['stages'] = ['execution_checked']
-                        payload = {**candidate, 'schema':service.schema(candidate['db'])}
-                        for retry in range(self.cfg['reviewer_attempts']):
-                            try:
-                                response, _ = await self.execute('reviewer', json.dumps(payload, ensure_ascii=False),
-                                    directory/f'reviewer-{key}-{retry}', metadata={**meta,'phase':'semantic_validation'}, langfuse=self.langfuse)
-                            except RoleExecutionError as exc:
-                                if not self.resilient:
-                                    raise
-                                stage_errors.append(self.phase_failure('reviewer',exc,directory/f'reviewer-failure-{key}-{retry}.json'))
-                                decision['reason'] = 'reviewer_failed: ' + str(exc)
-                                continue
-                            try:
-                                review = json.loads(response['answer'].strip().removeprefix('```json').removesuffix('```'))
-                                if type(review.get('approved')) is not bool or not isinstance(review.get('reason'), str):
-                                    raise ValueError('Invalid reviewer decision')
-                                independent = service.query(candidate['db'], review['independent_sql'], 1000, 10)
-                                from sql_evolution.loop import compare_rows
-                                approved = review['approved'] and compare_rows(independent, checked['reference_execution'])
-                                # Stability of reference execution is independently rechecked.
-                                approved = approved and compare_rows(checked['reference_execution'], service.query(candidate['db'], candidate['reference_sql'],1000,10))
-                                decision.update(status='admitted' if approved else 'rejected', review=review,
-                                    reason=review['reason'], stages=['execution_checked','semantic_checked'])
-                                break
-                            except (ValueError, KeyError, sqlite3.Error) as exc:
-                                decision['reason'] = str(exc)
-                    except (ValueError, KeyError, sqlite3.Error) as exc:
-                        decision['reason'] = str(exc)
-                    save(review_path, decision)
+                    decision = await self.review_candidate(candidate,context,directory,meta,service,stage_errors)
+                fixed_questions = {question_key(t['question']) for t in dataset['tasks']}
+                fixed_questions.update(question_key(a['task']['question']) for a in admitted)
+                candidate,decision,repairs = await self.repair_candidate(candidate,decision,context,directory,
+                    meta,service,stage_errors,fixed_questions)
+                decision = {**decision,'repair_history':repairs,'original_candidate_sha256':original_key}
+                key = digest(candidate)
+                seen.add(question_key(question))
+                if isinstance(candidate,dict) and isinstance(candidate.get('question'),str):
+                    seen.add(question_key(candidate['question']))
                 # Deterministic IDs make a resumed admission idempotent.
                 task_id = 'syn-'+digest([meta['split_seed'],meta['replicate_id'],iteration,key])[:24]
                 if decision['status'] == 'admitted':
@@ -540,12 +653,16 @@ class Experiment:
                         'review':decision}})
                 else:
                     rejected.append(decision)
-                context['existing_questions'].append(candidate['question'])
+                if isinstance(candidate,dict) and isinstance(candidate.get('question'),str):
+                    context['existing_questions'].append(candidate['question'])
                 history.append(decision)
             if len(admitted) >= self.cfg['generated_per_iteration']:
                 break
         value = {'admitted':admitted, 'rejected':rejected, 'generated':len(admitted)+len(rejected),
-                 'status':'partial' if stage_errors else 'completed', 'stage_errors':stage_errors}
+                 'status':'partial' if stage_errors else 'completed', 'stage_errors':stage_errors,
+                 'repair_attempts':sum(len(a['provenance']['review'].get('repair_history',[])) for a in admitted)
+                     + sum(len(r.get('repair_history',[])) for r in rejected),
+                 'repaired_admitted':sum(bool(a['provenance']['review'].get('repair_history')) for a in admitted)}
         save(finished, value)
         save(history_path, history)
         return value
@@ -650,6 +767,7 @@ class Experiment:
                     phase_failures=[{k:v for k,v in optimizer_outcome.items() if k not in ('candidate','optimization')}]
                         if optimizer_outcome.get('error') else [],
                     generation_errors=admission.get('stage_errors',[]),
+                    candidate_repairs=admission.get('repair_attempts',0), repaired_admitted=admission.get('repaired_admitted',0),
                     generated=admission['generated'], admitted=len(admission['admitted']), rejected=len(admission['rejected']),
                     training=self.training_totals(meta), optimizer_calls=optimizer_calls, applied=applied, unchanged=unchanged)
                 save(path, checkpoint)
@@ -662,18 +780,6 @@ class Experiment:
                     event['diff_excerpt']=changes[:8000]
                     event['diff_excerpt_truncated']=len(changes)>8000
                 enqueue_event(self.root, f'{key}:{iteration}', 'iteration-summary', {**meta,'iteration':iteration,'agent_version':version_hash(version),'dataset_version':dataset['sha256']}, event)
-                from sql_evolution.tracing import shared_client, deliver_outbox
-                if shared_client.get() is not None:
-                    async with self.telemetry_lock:
-                        delivery = asyncio.create_task(asyncio.to_thread(deliver_outbox,
-                            self.root, shared_client.get(), include_experiments=False))
-                        try:
-                            await asyncio.shield(delivery)
-                        except asyncio.CancelledError:
-                            await delivery
-                            raise
-                        except Exception as exc:
-                            print(f'[telemetry] delivery pending: {exc}; training continues',flush=True)
                 print(f'{key} iteration {iteration}/{self.cfg["max_iterations"]}: {status}, train={score["accuracy"]}, size={len(dataset["tasks"])}',flush=True)
             self.state['arms'][key] = {'status':'trained','final_checkpoint':str(path)}
             self.commit()
@@ -704,6 +810,7 @@ class Experiment:
         settings_path = self.root/'execution-settings.json'
         settings = read(settings_path) if settings_path.exists() else []
         settings.append({'started_at':time.time(), 'workers':self.workers,
+                         'candidate_repair_attempts':self.cfg.get('candidate_repair_attempts',2),
                          'failure_policy':self.cfg.get('failure_policy','continue'),
                          'recovery_wait_seconds':self.cfg.get('recovery_wait_seconds',30.0),
                          'rate_limit_max_attempts':self.cfg.get('rate_limit_max_attempts',10),
@@ -778,40 +885,44 @@ async def launch(args):
         prepare(directory,cfg,Path(cfg.get('data_dir',DEFAULT_DATA)))
     lock=(directory/'runner.lock').open('a')
     try:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise RuntimeError('Another runner owns this experiment')
-    if args.upgrade_runner:
-        upgrade_runner(directory)
-    print(f'Experiment: {directory}', flush=True)
-    if args.resume:
-        print('Resuming saved tasks and checkpoints; completed evaluations are reused.', flush=True)
-    if args.dry_run:
-        print(json.dumps({'run_dir':str(directory),'status':'prepared','config':read(directory/'config.json')},indent=2))
-        return
-    if not os.environ.get('OPENROUTER_API_KEY'):
-        raise ValueError('Set OPENROUTER_API_KEY')
-    for path in ('node_modules/node/bin/node','node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'):
-        if not (ROOT/path).exists():
-            raise RuntimeError('Run npm ci before starting experiment')
-    from sql_evolution.tracing import tracing_client, shared_client, logging_content, deliver_outbox
-    with tracing_client(enabled=args.langfuse) as client:
-        if client is not None and not client.auth_check():
-            raise RuntimeError('Langfuse preflight authentication failed')
-        token=shared_client.set(client)
-        content=logging_content.set(read(directory/'config.json')['logging_mode']=='content')
         try:
-            print(json.dumps(await Experiment(directory,langfuse=args.langfuse,
-                static_workers=args.static_workers,dynamic_workers=args.dynamic_workers).run(args.service_url),indent=2))
-        except BaseException as exc:
-            state=read(directory/'state.json')
-            state.update(status='interrupted', error=str(exc) or type(exc).__name__)
-            save(directory/'state.json',state)
-            raise
-        finally:
-            deliver_outbox(directory,client)
-            logging_content.reset(content)
-            shared_client.reset(token)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Another runner owns this experiment')
+        if args.upgrade_runner:
+            upgrade_runner(directory)
+        print(f'Experiment: {directory}', flush=True)
+        if args.resume:
+            print('Resuming saved tasks and checkpoints; completed evaluations are reused.', flush=True)
+        if args.dry_run:
+            print(json.dumps({'run_dir':str(directory),'status':'prepared','config':read(directory/'config.json')},indent=2))
+            return
+        if not os.environ.get('OPENROUTER_API_KEY'):
+            raise ValueError('Set OPENROUTER_API_KEY')
+        for path in ('node_modules/node/bin/node','node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'):
+            if not (ROOT/path).exists():
+                raise RuntimeError('Run npm ci before starting experiment')
+        from sql_evolution.tracing import tracing_client, shared_client, logging_content
+        from sql_evolution.telemetry import start_sender
+        with tracing_client(enabled=args.langfuse,spool_dir=directory/'span-outbox') as client:
+            if client is not None:
+                start_sender(directory)
+            token=shared_client.set(client)
+            content=logging_content.set(read(directory/'config.json')['logging_mode']=='content')
+            try:
+                print(json.dumps(await Experiment(directory,langfuse=args.langfuse,
+                    static_workers=args.static_workers,dynamic_workers=args.dynamic_workers).run(args.service_url),indent=2))
+            except BaseException as exc:
+                state=read(directory/'state.json')
+                state.update(status='interrupted', error=str(exc) or type(exc).__name__)
+                save(directory/'state.json',state)
+                raise
+            finally:
+                # Context exit only flushes traces to the LOCAL spool. No network join here.
+                logging_content.reset(content)
+                shared_client.reset(token)
+    finally:
+        lock.close()
 
 
 def main():

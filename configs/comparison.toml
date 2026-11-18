@@ -34,3 +34,6 @@ rate_limit_max_wait_seconds = 300.0
 # Runtime role failures are recorded and recovered without aborting an arm.
 failure_policy = "continue"
 recovery_wait_seconds = 30.0
+
+# Correct rejected generated tasks and independently review each revision.
+candidate_repair_attempts = 2

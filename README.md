@@ -483,11 +483,13 @@ including common databases across overlapping splits/repeats; small cluster coun
 limit precision. Conditional step comparisons include only pairs where both methods
 established stability, while achievement fractions include every planned run.
 
-`--langfuse` authenticates before model calls and shares one client across the run.
+`--langfuse` validates local credentials and shares a local-spooling SDK client across
+the run. Authentication/connectivity and network delivery are handled by a detached
+sender; remote Langfuse availability does not gate training.
 `logging_mode="content"` includes questions, submitted SQL and bounded tool excerpts;
 `"metadata"` keeps those contents local. Raw RPC/reasoning events remain local.
 Scores have deterministic IDs in a durable outbox. `telemetry.json` reports delivery
-only after server reads confirm it; pending telemetry is retried on resume. Frozen
+only after server reads confirm it; pending telemetry is retried by the sender and on resume. Frozen
 holdout results are exported as SDK v5 local-dataset experiments using saved
 predictions (no extra model executions), linked by split hash, repeat, arm and
 checkpoint. Local experiment completion and telemetry delivery are separate states.
@@ -557,8 +559,8 @@ all planned training trajectories finish. After that barrier the two arms also
 run their holdout batches concurrently. SQLite evaluation runs outside the event
 loop, while task results and ledger updates are persisted through the event loop.
 The owned SQL subprocess writes diagnostics to `sql-service.log` rather than an
-undrained pipe. Telemetry delivery is serialized in a background thread, so it
-does not stop other workers from consuming their model/SQL responses.
+undrained pipe. Telemetry network delivery runs in a detached process. Checkpoints, model/SQL
+workers and trainer shutdown never await that process.
 
 HTTP 429 / Too Many Requests has a separate attempt budget. The runner logs
 `[rate-limit]` and pauses **new attempts in both arms** using a shared cooldown.
@@ -633,3 +635,60 @@ every training role. These counters must be reported when interpreting the paper
 results. Configuration/data-integrity preflight still rejects an invalid experiment;
 an unrecoverable external service remains visibly waiting until restored or stopped.
 `failure_policy="strict"` retains the prior interrupt-on-error behavior for diagnostics.
+
+Reviewer HTTP 403 is retried with the identical payload and new execution/attempt
+IDs, using the normal network backoff and (under continuation policy) recovery
+waiting after each exhausted retry batch. A 403 never becomes a semantic rejection
+or a request to rewrite the task. Cached 403 decisions in unfinished stages are
+re-reviewed; completed historical checkpoints and admissions are retained.
+
+Every other candidate rejection (execution error, duplicate, ambiguity, wrong
+reference, reviewer refusal, or independent-result mismatch) is returned to the
+generator with the original candidate and concrete validation/review feedback.
+`candidate_repair_attempts=2` permits two author revisions after the initial case.
+The generator must save the correction through its normal tools, and each changed
+revision repeats execution checks and independent semantic review. It may keep the
+question when only SQL needs repair; questions already in train/admitted results
+remain protected by deduplication. Unchanged rejected submissions are not accepted.
+After repair exhaustion the candidate remains rejected and the arm continues.
+
+Feedback, generated revisions and outcomes live under
+`generation/repairs/<original-candidate-hash>/<attempt>/`. Source and review pointers
+make stage recovery reuse already paid repair/review calls. Admission provenance
+retains `repair_history`; iteration reports include `candidate_repairs` and
+`repaired_admitted`. The ledger classifies author repair calls as
+`phase=generation_repair`, including failed and rejected revisions. All repair
+inputs are train-only and stay outside the solver input.
+
+Langfuse delivery is fully independent of experiment execution. The trainer's SDK
+writes native OTLP spans to `span-outbox/*.pb`, preserving original trace and
+observation IDs; scores and summaries retain their existing durable JSON outboxes.
+At checkpoints the trainer only saves local artifacts. At exit it only flushes
+SDK spans to disk; it does not drain network queues or join the sender.
+
+A detached singleton sender starts automatically with `--langfuse`, polls the local
+queues and survives the trainer's exit. It sends scores in batches of up to 100,
+flushes once per batch, and confirms score IDs using the server's bulk filter.
+Accepted spans remain pending until their traces are visible on the server.
+Stable IDs and acknowledgements support retries without duplicating scores.
+The sender has no `OPENROUTER_API_KEY` and never invokes model roles; experiment
+exports only replay saved predictions after all holdout evaluation has completed.
+
+Inspect `telemetry.json` for pending scores/spans/events/experiments,
+`telemetry-worker.json` for sender lifecycle, and `telemetry-worker.log` for delivery
+errors. `caught_up` means all currently queued data is confirmed while the overall
+experiment is still in progress; final `delivered` includes experiment exports.
+Network failures leave the durable queue pending and do not interrupt either arm.
+After the trainer exits, the sender drains remaining work; if delivery makes no
+progress for 60 seconds it exits and leaves the queue for the next sender.
+
+To deliver a retained queue manually, with no training or model calls:
+
+```bash
+uv run --locked --env-file .env python -m sql_evolution.telemetry \
+  runs/comparison-EXPERIMENT_ID --watch
+```
+
+Omit `--watch` for one bounded delivery pass. The sender lock prevents concurrent
+senders from owning the same queue. This instrumentation-only source update is
+accepted by `--resume ... --upgrade-runner`; saved evaluations remain valid.

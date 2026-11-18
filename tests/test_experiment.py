@@ -39,7 +39,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.reject_review=False
 
     def config(self, **overrides):
-        return {**DEFAULTS,'failure_policy':'strict','replicates':1,'max_iterations':3,'checkpoint_iterations':[0,1,2,3],
+        return {**DEFAULTS,'candidate_repair_attempts':0,'failure_policy':'strict','replicates':1,'max_iterations':3,'checkpoint_iterations':[0,1,2,3],
                 'generated_per_iteration':1,**overrides}
 
     async def fake(self,role,message,*,run_dir,**kwargs):
@@ -296,7 +296,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         paths=list((self.root/'telemetry-outbox').glob('*.json'))
         self.assertEqual(len(paths),2)
         client=MagicMock()
-        client.api.scores.get_many.side_effect=lambda **kwargs: type('Response',(),{'data':[type('Score',(),{'id':kwargs['id']})()]})()
+        client.api.scores.get_many.side_effect=lambda **kwargs: type('Response',(),{'data':[type('Score',(),{'id':i})() for i in kwargs['id'].split(',')]})()
         with patch('sql_evolution.tracing.export_experiments',return_value='delivered'):
             deliver_outbox(self.root,client)
             self.assertEqual(read(self.root/'telemetry.json')['telemetry_status'],'delivered')

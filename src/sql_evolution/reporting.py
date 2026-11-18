@@ -105,6 +105,7 @@ def report(root):
                     row=dict(**meta,iteration=cp['iteration'],update_status=cp['update_status'],
                         optimizer_status=cp.get('optimizer_status',cp['update_status']),
                         generation_status=cp.get('generation_status','not_recorded'),
+                        candidate_repairs=cp.get('candidate_repairs',0),repaired_admitted=cp.get('repaired_admitted',0),
                         phase_failure_count=len(cp.get('phase_failures',[]))+len(cp.get('generation_errors',[])),
                         agent_hash=version_hash(cp['version']),
                         dataset_hash=cp['dataset']['sha256'],train_size=score['total'],

@@ -109,3 +109,12 @@ def behavior_failure(error):
         'budget exhausted', 'without finish_', 'without submitting sql',
         'without a text answer', 'without an assistant message', 'pi run aborted',
     ))
+
+
+def forbidden_error(error):
+    """Recognize a provider 403 even when Pi wraps it as plain text."""
+    error = getattr(error, 'cause', error)
+    code = getattr(error, 'status_code', None) or getattr(error, 'code', None)
+    response = getattr(error, 'response', None)
+    code = code or getattr(response, 'status_code', None)
+    return str(code) == '403' or bool(re.search(r'\b403\b', str(error)))

@@ -1,0 +1,220 @@
+"""Exercise the pinned GEPA engine with real SQLite and offline provider responses."""
+
+import asyncio
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from sql_evolution.datasets import make_split, read, save
+from sql_evolution.experiment import Experiment, configuration, prepare
+from sql_evolution.gepa_experiment import GEPAAdapter, candidate_texts, decode_candidate
+from sql_evolution.gepa_reporting import budget_points
+from sql_evolution.tracing import experiment_context
+
+
+def prepare_fixture(tmp_path):
+    data = tmp_path/'data'
+    dbs = data/'resource/databases'
+    dbs.mkdir(parents=True)
+    with sqlite3.connect(dbs/'demo.sqlite') as db:
+        db.executescript('CREATE TABLE items(x INTEGER); INSERT INTO items VALUES(1),(2),(2);')
+    tasks = [dict(instance_id=f'local{i:03}', db='demo', question=f'Return every item x, task {i}.') for i in range(5)]
+    (data/'spider2-lite.jsonl').write_text('\n'.join(json.dumps(t) for t in tasks))
+    gold = data/'evaluation_suite/gold'
+    (gold/'exec_result').mkdir(parents=True)
+    (gold/'spider2lite_eval.jsonl').write_text('\n'.join(json.dumps(dict(
+        instance_id=t['instance_id'], condition_cols=[], ignore_order=True)) for t in tasks))
+    for task in tasks:
+        (gold/'exec_result'/f"{task['instance_id']}.csv").write_text('x\n1\n2\n2\n')
+
+    def start(extra=''):
+        config = tmp_path/'test.toml'
+        config.write_text('arms = ["gepa", "gepa_dynamic"]\nreplicates = 1\nmax_iterations = 3\n'
+                          'reflection_minibatch_size = 5\ngepa_components = "prompt"\n'
+                          'candidate_repair_attempts = 0\ngenerated_per_iteration = 1\n'
+                          'network_max_attempts = 1\n' + extra)
+        root = tmp_path/'run'
+        prepare(root, configuration(config), data)
+        split, = read(root/'split.json')
+        calls = []
+        injected = {'phase': None}
+
+        async def fake(role, message, *, run_dir, **kwargs):
+            run_dir.mkdir(parents=True)
+            meta = experiment_context.get()
+            calls.append((dict(meta), message))
+            if injected['phase'] == meta['phase']:
+                injected['phase'] = None
+                raise RuntimeError('offline provider unavailable')
+            usage = {'totalTokens': 10, 'cost': {'total': .01}}
+            if role == 'agent':
+                assert 'reference_sql' not in message
+                fixed = 'preserve all duplicates' in kwargs['agent_version']['prompt']
+                answer = 'SELECT x FROM items' if fixed and not meta['task_id'].startswith('syn-') else 'SELECT DISTINCT x FROM items'
+                if meta['phase'] == 'checkpoint_holdout':
+                    assert read(root/'state.json')['training_frozen']
+                    assert (root/'holdout-plan.json').exists()
+                (run_dir/'sql-tools.jsonl').write_text(json.dumps(
+                    {'tool': 'execute_sql', 'arguments': {'sql': answer}, 'result': f"trace for {meta['task_id']}"}) + '\n')
+            elif role == 'reflection':
+                assert all(i not in message for i in split['ids']['valset'] + split['ids']['holdout'])
+                answer = {1: 'preserve all duplicates', 2: '   ', 3: 'preserve all duplicates for each item'}[meta['iteration']]
+            elif role == 'generator':
+                ctx = kwargs['generator_context']
+                assert ctx['optimization']['diagnosis'] is None
+                assert ctx['changes'] and ctx['train_snapshot_sha256']
+                assert {c['instance_id'] for c in ctx['cases']} <= set(split['ids']['train_initial'])
+                candidate = dict(db='demo', question='Display one x for each item without deduplicating.',
+                                 reference_sql='SELECT x FROM items', counterexample_sql='SELECT DISTINCT x FROM items',
+                                 parent_failure_ids=[ctx['cases'][0]['instance_id']], targeted_change='Preserve duplicates',
+                                 failure_hypothesis='May deduplicate', reference_explanation='One row per item', difficulty='easy')
+                duplicate = {**candidate, 'question': ctx['cases'][0]['question']}
+                rejected = {**candidate, 'question': 'Question rejected by independent review.'}
+                save(run_dir/'candidates.json', [duplicate, rejected, candidate])
+                answer = 'done'
+            else:
+                answer = json.dumps(dict(approved='Question rejected' not in message,
+                                         reason='Independent review', independent_sql='SELECT x FROM items'))
+            return dict(status='completed', answer=answer, usage=usage, run_id=meta['execution_id'])
+
+        experiment = lambda: Experiment(root, role_runner=fake)
+        return root, split, calls, injected, experiment
+
+    return start
+
+
+
+class GEPAExperimentTests(unittest.TestCase):
+    def fixture(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        return prepare_fixture(Path(temporary.name))
+
+    def test_gepa_offline_protocol(self):
+        root, split, calls, _, experiment = self.fixture()('budget_checkpoints_usd = [0.15, 0.30, 0.50]\n')
+        tasks = split['train_initial'] + split['valset'] + split['holdout']
+        assert make_split(tasks)['holdout'] == split['holdout']
+        assert len(set(sum(split['ids'].values(), []))) == len(tasks)
+        assert not calls
+        fixed, dynamic = (root/'split-42/replicate-0'/arm for arm in ('gepa', 'gepa_dynamic'))
+        result = asyncio.run(experiment().run())
+        assert result['primary_pairs_complete'] == 1
+        assert result['primary_delta_accuracy'] == 0
+        assert read(fixed/'rounds/0001.json')['accepted']
+        perfect = read(fixed/'rounds/0002.json')
+        assert perfect['skip_reason'] == 'all_scores_perfect'
+        first = read(dynamic/'rounds/0001.json')
+        assert len(first['parent_batch']) == 5 and len(set(first['parent_batch'])) == 3
+        calls_in_stage = [m['task_id'] for m, _ in calls if m['arm'] == 'gepa_dynamic'
+                          and m['phase'] == 'gepa_train_parent' and m['iteration'] == 1]
+        assert sorted(calls_in_stage) == sorted(set(first['parent_batch']))
+        second = read(dynamic/'rounds/0002.json')
+        assert second['invalid_artifact'] and second['rejection'] and not second['accepted']
+        assert second['parent_scores'] == [int(not i.startswith('syn-')) for i in second['parent_batch']]
+        third = read(dynamic/'rounds/0003.json')
+        assert third['rejection'] and 'invalid_artifact' not in third and not third['accepted']
+        assert not any(m['arm'] == 'gepa_dynamic' and m['phase'] == 'gepa_train_candidate'
+                       and m['iteration'] == 2 for m, _ in calls)
+        syn, = {i for i in second['sampled_ids'] if i.startswith('syn-')}
+        assert syn in second['reflected_ids']
+        assert any(m['role'] == 'reflection' and f'trace for {syn}' in text for m, text in calls)
+        admission, = (dynamic/'admissions').glob('*/admission.json')
+        assert len(read(admission)['rejected']) == 2
+        assert len(read(admission)['admitted']) == 1
+        assert len(list((fixed/'holdout').glob('*/result.json'))) == 2
+        assert any(r['role'] == 'reflection' for r in read(root/'ledger.json'))
+        assert result['stability_pairs'] == 1
+        count = len(calls)
+        asyncio.run(experiment().run())
+        assert len(calls) == count
+
+
+    def test_gepa_resume_reuses_completed_operations(self):
+        for crash in ('before_admission', 'before_sync', 'after_sync', 'provider'):
+            with self.subTest(crash=crash):
+                self.check_resume(crash)
+
+
+    def check_resume(self, crash):
+        root, split, calls, injected, experiment = self.fixture()('budget_checkpoints_usd = [0.15, 0.30, 0.50]\n')
+        dynamic = root/'split-42/replicate-0/gepa_dynamic'
+        with ExitStack() as stack:
+            if crash == 'before_admission':
+                import sql_evolution.experiment as runner
+                original = runner.save
+
+                def fail(path, value):
+                    if path.name == 'admission.json':
+                        raise OSError('crash during admission')
+                    original(path, value)
+
+                stack.enter_context(patch.object(runner, 'save', fail))
+            elif crash in ('before_sync', 'after_sync'):
+                original = GEPAAdapter.apply_admission
+
+                def fail(self, *args):
+                    if crash == 'after_sync':
+                        original(self, *args)
+                    raise OSError('crash during admission synchronization')
+
+                stack.enter_context(patch.object(GEPAAdapter, 'apply_admission', fail))
+            else:
+                injected['phase'] = 'gepa_reflection'
+            with self.assertRaises((RuntimeError, OSError)):
+                asyncio.run(experiment().run())
+        assert not read(root/'state.json')['training_frozen']
+        assert read(root/'summary.json')['status'] == 'incomplete'
+        assert not any(m['phase'] == 'checkpoint_holdout' for m, _ in calls)
+        asyncio.run(experiment().run())
+        assert sum(m['role'] == 'generator' for m, _ in calls) == 1
+        assert sum(m['role'] == 'reviewer' for m, _ in calls) == 2
+        admission, = (dynamic/'admissions').glob('*/admission.json')
+        task, = read(admission)['admitted']
+        trajectory = read(dynamic/'trajectory.json')
+        assert len(trajectory['admissions']) == 1
+        dataset = read(dynamic/'train-snapshots'/f"{trajectory['final_train_sha256']}.json")
+        assert len(dataset['tasks']) == len(split['train_initial']) + 1
+        assert task['task']['instance_id'] in dataset['references']
+        if crash == 'provider':
+            assert any(r['cost_status'] == 'unknown' for r in read(root/'ledger.json'))
+
+
+    def test_budget_excludes_overshoot_and_marks_unknown(self):
+        root, _, _, _, experiment = self.fixture()('budget_checkpoints_usd = [0.02, 0.03, 0.035]\n')
+        result = asyncio.run(experiment().run())
+        assert all(a['reason'] == 'dollar_budget' and a['overspend_known_usd'] > 0 for a in result['arms'])
+        assert all(len(a['candidates']) == 1 for a in result['arms'])
+        baseline = {'candidate_id': 0, 'valset_accuracy': .5, 'training': {'known_cost_usd': .01, 'cost_usd': .01}}
+        unknown = {'candidate_id': 1, 'valset_accuracy': .9, 'training': {'known_cost_usd': .03, 'cost_usd': None}}
+        tie = {'candidate_id': 2, 'valset_accuracy': .5, 'training': {'known_cost_usd': .02, 'cost_usd': .02}}
+        trajectory = {'reason': 'round_limit', 'training': {'cost_usd': .04}}
+        points = budget_points([baseline, unknown, tie], [.019, .025, .03, .05], trajectory)
+        assert [p['candidate_id'] for p in points] == [0, 0, None, None]
+        assert points[-1]['status'] == 'unknown_cost' and points[-1]['search_ended_before_point']
+
+
+    def test_full_artifact_roundtrip(self):
+        from sql_evolution.artifacts import TOOL_DESCRIPTIONS
+        base = {'prompt': 'base', 'skills': {'keep': 'Old skill'}, 'tool_descriptions': dict(TOOL_DESCRIPTIONS)}
+        texts = candidate_texts(base, 'full')
+        assert decode_candidate(texts, base, 'full') == base
+        texts['skills'] = '{"new": "Revised skill"}'
+        texts['tool_submit_sql'] = 'Submit final SQL.'
+        updated = decode_candidate(texts, base, 'full')
+        assert updated['skills'] == {'new': 'Revised skill'}
+        assert updated['tool_descriptions']['submit_sql'] == 'Submit final SQL.'
+        with self.assertRaises(ValueError):
+            decode_candidate({**texts, 'skills': '{"../bad": "yes"}'}, base, 'full')
+
+    def test_pilot_leaves_holdout_for_main_experiment(self):
+        root, _, calls, _, experiment = self.fixture()(
+            'budget_checkpoints_usd = [0.15, 0.30, 0.50]\ntraining_only = true\n')
+        result = asyncio.run(experiment().run())
+        assert result['training_only'] and result['status'] == 'complete'
+        assert result['arms'][-1]['admission_rate'] == 1/3
+        assert not any(m['phase'] == 'checkpoint_holdout' for m, _ in calls)
+        assert not (root/'paired-tasks.json').exists()

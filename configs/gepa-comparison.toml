@@ -1,0 +1,12 @@
+arms = ["gepa", "gepa_dynamic"]
+split_seeds = [42, 43, 44]
+replicates = 3
+max_iterations = 30
+validation_fraction = 0.20
+gepa_components = "full"
+reflection_minibatch_size = 3
+max_metric_calls = 5000
+generated_per_iteration = 3
+
+# Provisional grid. Set the main experiment grid from the measured pilot costs.
+budget_checkpoints_usd = [1.0, 2.0, 4.0, 8.0]

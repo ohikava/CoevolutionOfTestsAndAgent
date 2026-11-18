@@ -1,0 +1,9 @@
+arms = ["gepa", "gepa_dynamic"]
+split_seeds = [42]
+replicates = 1
+max_iterations = 3
+gepa_components = "prompt"
+max_metric_calls = 750
+generated_per_iteration = 1
+training_only = true
+budget_checkpoints_usd = [0.25, 0.50, 1.00, 2.00]

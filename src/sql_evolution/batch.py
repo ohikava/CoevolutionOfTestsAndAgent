@@ -126,7 +126,8 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
                 if sql:
                     try:
                         pred = evaluator.service.query(task['db'], sql, 1000, 10)
-                        matched = compare_rows(pred, gold[i])
+                        # An admitted reference fits the cap, so an oversized prediction differs in row count.
+                        matched = not pred['truncated'] and compare_rows(pred, gold[i])
                         record.update(score=int(matched), status='correct' if matched else 'incorrect')
                     except sqlite3.Error as exc:
                         record.update(status='execution_error', error=str(exc))

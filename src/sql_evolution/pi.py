@@ -13,7 +13,7 @@ import tomllib
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
-ROLES = ("agent", "optimizer", "generator", "reviewer")
+ROLES = ("agent", "optimizer", "generator", "reviewer", "reflection")
 
 
 def sum_usage(messages: list[dict]) -> dict:
@@ -62,7 +62,8 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
     skills = {}
     # With no read tool, attach full role skills explicitly rather than an
     # index whose contents the model cannot retrieve.
-    for skill in sorted((ROOT / profile["skills"]).rglob("SKILL.md")):
+    skill_paths = sorted((ROOT / profile["skills"]).rglob("SKILL.md")) if "skills" in profile else []
+    for skill in skill_paths:
         relative = str(skill.relative_to(ROOT))
         skills[relative] = skill.read_text()
         prompt += f"\n\n# Skill: {relative}\n{skills[relative]}"

@@ -5,6 +5,7 @@ description = "Iterative SQL agent evaluation, optimization, and test generation
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "gepa==0.1.4",
     "langfuse>=5.2.0",
 ]
 

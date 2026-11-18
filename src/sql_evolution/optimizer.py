@@ -27,7 +27,7 @@ def validate_context(context: dict) -> None:
         raise ValueError("At least one scored development failure is required")
 
 
-def build_context(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int = 16) -> dict:
+def load_observations(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int = 16) -> dict:
     """No references, gold SQL, raw reasoning or arbitrary filesystem access."""
     version = load_version(batch_dir / "agent-version.json")
     tasks = json.loads((batch_dir / "tasks.json").read_text())
@@ -42,6 +42,8 @@ def build_context(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int =
     if manifest.get("agent_version_sha256") != version_hash(version):
         raise ValueError("Batch agent version hash mismatch")
     cases = []
+    provenance = batch_dir / "provenance.json"
+    origins = json.loads(provenance.read_text()) if provenance.exists() else {}
     for task in tasks:
         task_id = task["instance_id"]
         from sql_evolution.datasets import safe_id
@@ -69,9 +71,13 @@ def build_context(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int =
                       "solver_error": result.get("error"),
                       "submitted_sql": submission.read_text() if submission.exists() else None,
                       "trace": trace, "trace_status": "available" if trace_path.exists() else "missing",
-                      "provenance": json.loads((batch_dir / "provenance.json").read_text()).get(task_id) if (batch_dir / "provenance.json").exists() else {"source": "original"}})
-    context = {"version": version, "cases": cases,
-               "max_tool_calls": max_tool_calls, "max_turns": max_turns}
+                      "provenance": origins.get(task_id, {"source": "original"})})
+    return {"version": version, "cases": cases,
+            "max_tool_calls": max_tool_calls, "max_turns": max_turns}
+
+
+def build_context(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int = 16) -> dict:
+    context = load_observations(batch_dir, max_tool_calls=max_tool_calls, max_turns=max_turns)
     validate_context(context)
     return context
 

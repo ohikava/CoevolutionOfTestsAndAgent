@@ -4,13 +4,17 @@ import json
 from pathlib import Path
 import time
 
+PAIRS = (('static', 'dynamic'), ('gepa', 'gepa_dynamic'))
+ARMS = {arm for pair in PAIRS for arm in pair}
+
 
 def progress_rows(directory):
     """Show the latest evaluation batch of each arm in one paired repeat."""
     directory = Path(directory).resolve()
     arm_root = next((p for p in (directory, *directory.parents)
-                     if p.name in ('static', 'dynamic')), None)
-    roots = [arm_root.parent / arm for arm in ('static', 'dynamic')] if arm_root else [directory]
+                     if p.name in ARMS), None)
+    pair = next((pair for pair in PAIRS if arm_root and arm_root.name in pair), None)
+    roots = [arm_root.parent / arm for arm in pair] if pair else [directory]
     rows = []
     for root in roots:
         batches = list(root.rglob('tasks.json')) if root.exists() else []
@@ -58,10 +62,10 @@ def main():
     try:
         while True:
             batches = list(args.run_dir.rglob('tasks.json'))
-            repeats = sorted({next((p.parent for p in path.parents if p.name in ('static', 'dynamic')),
+            repeats = sorted({next((p.parent for p in path.parents if p.name in ARMS),
                                    path.parent) for path in batches})
             for repeat in repeats:
-                directory = repeat / 'static' if (repeat / 'static').exists() else repeat
+                directory = next((repeat/arm for arm in sorted(ARMS) if (repeat/arm).is_dir()), repeat)
                 rows = progress_rows(directory)
                 old = previous.get(repeat)
                 changed_batch = old is None or [r[:2] for r in rows] != [r[:2] for r in old]

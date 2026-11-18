@@ -692,3 +692,41 @@ uv run --locked --env-file .env python -m sql_evolution.telemetry \
 Omit `--watch` for one bounded delivery pass. The sender lock prevents concurrent
 senders from owning the same queue. This instrumentation-only source update is
 accepted by `--resume ... --upgrade-runner`; saved evaluations remain valid.
+
+## Paired GEPA experiment
+
+The [experiment specification](docs/gepa-dynamic-experiment-spec.md) compares
+`gepa` on a fixed training set with `gepa_dynamic` on a training set that grows
+after accepted edits. Both arms use GEPA 0.1.4, the same paired search seed and
+a fixed validation set for version selection. Holdout evaluation starts after
+every trajectory and every budget checkpoint selection has been frozen.
+
+Prepare the main schedule and verify the splits without model calls.
+
+```bash
+uv run --locked python -m sql_evolution.experiment \
+  --config configs/gepa-comparison.toml --output-dir runs/gepa-dry-run --dry-run
+```
+
+The pilot uses a single split and repeat, edits the system prompt and measures
+training costs without evaluating holdout. With `npm ci` complete and
+`OPENROUTER_API_KEY` in `.env`, run it with:
+
+```bash
+uv run --locked --env-file .env python -m sql_evolution.experiment \
+  --config configs/gepa-pilot.toml --output-dir runs/gepa-pilot
+```
+
+Use the pilot's per-phase costs and admission rate to set the provisional
+`budget_checkpoints_usd` in the main profile before preparing the paid run.
+The main profile optimizes the prompt, skill map and individual SQL tool
+descriptions. Resume an interrupted experiment with the same runtime and
+`--resume runs/<run-id>`. The GEPA engine state, round journals and admission
+records let the runner reuse confirmed results.
+
+The main run writes `summary.json`, `paired-tasks.csv`,
+`holdout-by-budget.svg`, `ledger.json` and a `semantic-audit.csv` sample
+when synthetic cases were admitted. The highest configured budget is the
+primary comparison point. Unknown costs can leave a point incomplete. The
+report marks budget points reached after the search stopped and charges holdout
+evaluation separately.

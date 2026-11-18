@@ -50,6 +50,33 @@ def make_split(tasks, seed=42, fraction=.8, mode='task'):
     return dict(value, sha256=digest(value))
 
 
+def make_gepa_split(tasks, seed, fraction, validation_fraction):
+    original = make_split(tasks, seed, fraction, 'task')
+    train = original['train']
+    if len(train) < 2 or not 0 < validation_fraction < 1:
+        raise ValueError('GEPA requires nonempty train, valset and holdout')
+    validation_seed = int(digest(['validation', seed])[:16], 16)
+    ids = [t['instance_id'] for t in train]
+    random.Random(validation_seed).shuffle(ids)
+    count = max(1, min(len(ids) - 1, int(len(ids) * validation_fraction)))
+    selected = set(ids[:count])
+    subsets = {
+        'train_initial': [t for t in train if t['instance_id'] not in selected],
+        'valset': [t for t in train if t['instance_id'] in selected],
+        'holdout': original['holdout'],
+    }
+    membership = {k: [t['instance_id'] for t in rows] for k, rows in subsets.items()}
+    combined = [i for ids in membership.values() for i in ids]
+    if (not all(membership.values()) or len(set(combined)) != len(combined)
+            or set(combined) != {t['instance_id'] for t in tasks}):
+        raise ValueError('Invalid GEPA split membership')
+    value = dict(seed=seed, mode='task', fraction=fraction, validation_seed=validation_seed,
+                 validation_fraction=validation_fraction, original_split_sha256=original['sha256'],
+                 **subsets, ids=membership, ids_sha256={k: digest(v) for k, v in membership.items()},
+                 dataset_sha256={k: digest(v) for k, v in subsets.items()})
+    return dict(value, sha256=digest(value))
+
+
 def snapshot(tasks, references=None, provenance=None):
     tasks = [solver_task(t) for t in tasks]
     ids = [safe_id(t['instance_id']) for t in tasks]

@@ -65,3 +65,9 @@ finish_generation. Finish through that tool; prose alone does not submit a set.
 Do not claim the solver fails a generated task without an actual solver run.
 
 Generate even after regressions or unchanged updates. Use accumulated train questions and rejection history to avoid repeats. Tool budgets bound repair attempts.
+
+For a GEPA acceptance event, use the parent failures and the accepted diff to
+infer which behavior the edit was meant to improve. The diagnosis may be absent.
+Use the event's train snapshot and generation history to check for duplicates.
+When the runner allows a partial set, finish with the cases you have saved,
+including an empty set if none meets the requirements.

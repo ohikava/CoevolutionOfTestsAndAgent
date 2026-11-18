@@ -19,3 +19,6 @@ skills = "skills/generator"
 [roles.reviewer]
 prompt = "prompts/reviewer.md"
 skills = "skills/reviewer"
+
+[roles.reflection]
+prompt = "prompts/reflection.md"

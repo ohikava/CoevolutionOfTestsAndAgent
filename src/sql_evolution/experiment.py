@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import difflib
 import fcntl
 import hashlib
+from importlib.metadata import version as package_version
 import json
 import math
 import os
@@ -23,9 +24,9 @@ from sql_evolution.accounting import collect, totals
 from sql_evolution.agent import select_tasks, task_message
 from sql_evolution.artifacts import current_version, load_version, version_hash
 from sql_evolution.batch import run_batch
-from sql_evolution.datasets import digest, make_split, persist_snapshot, read, save, snapshot
+from sql_evolution.datasets import digest, make_gepa_split, make_split, persist_snapshot, read, save, snapshot
 from sql_evolution.evaluation import Evaluator
-from sql_evolution.generator import question_key, validate_candidates
+from sql_evolution.generator import DatabaseChangedError, admission_id, question_key, validate_candidates
 from sql_evolution.optimizer import build_context, compare_evaluations
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DEFAULT_DATA, DatabaseService
@@ -40,15 +41,58 @@ DEFAULTS = dict(arms=['static', 'dynamic'], split_seeds=[42], replicates=3,
     generation_attempts=1, candidate_repair_attempts=2, failure_policy='continue', recovery_wait_seconds=30.0, static_workers=4, dynamic_workers=4,
     rate_limit_max_attempts=10, rate_limit_wait_seconds=30.0, rate_limit_max_wait_seconds=300.0, network_max_attempts=3, network_retry_delay_seconds=2.0, logging_mode='metadata', semantic_validation_policy='independent_sql')
 
+GEPA_ARMS = ['gepa', 'gepa_dynamic']
+GEPA_DEFAULTS = dict(validation_fraction=.20, gepa_components='full',
+                     reflection_minibatch_size=3, max_metric_calls=5000, training_only=False,
+                     training_protocol='budget', update_policy='strict_improvement')
+GEPA_SEARCH = dict(candidate_selection_strategy='pareto', frontier_type='instance',
+                   acceptance_criterion='strict_improvement', val_evaluation_policy='full_eval',
+                   module_selector='round_robin', use_merge=False, mutations_per_round=1,
+                   batch_sampler='epoch_shuffled', skip_perfect_score=True)
+
+
+def search_seed(split_seed, replicate):
+    return int(digest(['gepa-search', split_seed, replicate])[:16], 16)
+
+
+def experiment_splits(tasks, cfg):
+    if cfg['arms'] == GEPA_ARMS:
+        return [make_gepa_split(tasks, seed, cfg['train_fraction'], cfg['validation_fraction'])
+                for seed in cfg['split_seeds']]
+    return [make_split(tasks, seed, cfg['train_fraction'], cfg['split_mode']) for seed in cfg['split_seeds']]
+
 
 def configuration(path):
     supplied = tomllib.loads(Path(path).read_text())
-    unknown = set(supplied) - set(DEFAULTS) - {'data_dir'}
+    is_gepa = supplied.get('arms') == GEPA_ARMS
+    defaults = {**DEFAULTS, **GEPA_DEFAULTS, **GEPA_SEARCH, 'failure_policy': 'strict'} if is_gepa else DEFAULTS
+    unknown = set(supplied) - set(defaults) - ({'budget_checkpoints_usd', 'data_dir'} if is_gepa else {'data_dir'})
     if unknown:
         raise ValueError(f'Unknown configuration fields: {sorted(unknown)}')
-    cfg = {**DEFAULTS, **supplied}
-    if cfg['arms'] != ['static', 'dynamic'] or cfg['training_protocol'] != 'fixed_horizon' or cfg['update_policy'] != 'always_valid':
-        raise ValueError('Comparison requires paired arms, fixed_horizon and always_valid')
+    cfg = {**defaults, **supplied}
+    if (cfg['arms'] not in (['static', 'dynamic'], GEPA_ARMS)
+            or cfg['training_protocol'] != defaults['training_protocol']
+            or cfg['update_policy'] != defaults['update_policy']):
+        raise ValueError('Invalid paired comparison profile')
+    if is_gepa:
+        budgets = cfg.get('budget_checkpoints_usd')
+        if (not isinstance(budgets, list) or not budgets
+                or any(type(b) not in (int, float) or not math.isfinite(b) or b <= 0 for b in budgets)
+                or sorted(set(budgets)) != budgets):
+            raise ValueError('GEPA requires increasing positive budget_checkpoints_usd')
+        if (cfg['split_mode'] != 'task' or cfg['train_fraction'] != .8
+                or type(cfg['validation_fraction']) not in (int, float)
+                or not 0 < cfg['validation_fraction'] < 1
+                or cfg['gepa_components'] not in ('prompt', 'full')
+                or type(cfg['training_only']) is not bool
+                or cfg['static_workers'] != cfg['dynamic_workers']
+                or cfg['min_stable_checkpoints'] < 3
+                or cfg['failure_policy'] != 'strict'
+                or any(cfg[k] != v for k, v in GEPA_SEARCH.items())):
+            raise ValueError('Invalid GEPA comparison settings')
+        for k in ('reflection_minibatch_size', 'max_metric_calls'):
+            if type(cfg[k]) is not int or cfg[k] < 1:
+                raise ValueError(f'{k} must be a positive integer')
     for key in ('replicates', 'max_iterations', 'min_stable_checkpoints', 'reviewer_attempts', 'generation_attempts'):
         if type(cfg[key]) is not int or cfg[key] < 1:
             raise ValueError(f'{key} must be positive integer')
@@ -78,9 +122,12 @@ def configuration(path):
             raise ValueError(f'{key} must be positive and finite')
     if cfg['rate_limit_max_wait_seconds'] < cfg['rate_limit_wait_seconds']:
         raise ValueError('rate_limit_max_wait_seconds must be >= rate_limit_wait_seconds')
-    cp = cfg['checkpoint_iterations']
-    if not cp or any(type(i) is not int for i in cp) or sorted(set(cp)) != cp or cp[0] != 0 or cp[-1] != cfg['max_iterations']:
-        raise ValueError('Checkpoint schedule must increase from zero to horizon')
+    if is_gepa:
+        cfg.pop('checkpoint_iterations')
+    else:
+        cp = cfg['checkpoint_iterations']
+        if not cp or any(type(i) is not int for i in cp) or sorted(set(cp)) != cp or cp[0] != 0 or cp[-1] != cfg['max_iterations']:
+            raise ValueError('Checkpoint schedule must increase from zero to horizon')
     if (not cfg['split_seeds'] or any(type(s) is not int for s in cfg['split_seeds'])
             or len(set(cfg['split_seeds'])) != len(cfg['split_seeds'])):
         raise ValueError('Unique integer split seeds required')
@@ -95,7 +142,12 @@ def fingerprint(data_dir):
     files = [ROOT/'.pi/roles.toml', ROOT/'uv.lock', ROOT/'package-lock.json', ROOT/'pyproject.toml']
     for folder in (ROOT/'prompts', ROOT/'skills', ROOT/'.pi', ROOT/'src/sql_evolution', data_dir):
         files.extend(p for p in folder.rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc')
-    return {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(set(files)) if p.is_file()}
+    result = {}
+    for path in sorted(set(files)):
+        if path.is_file():
+            with path.open('rb') as stream:
+                result[str(path.resolve())] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return result
 
 
 # Explicit upgrades cover orchestration and optimizer completion handling.
@@ -129,6 +181,8 @@ def resume_fingerprint(directory, manifest):
 def upgrade_runner(directory):
     """Explicit, audited upgrade of orchestration only; never rewrite the manifest."""
     manifest = read(directory/'manifest.json')
+    if 'gepa_version' in manifest:
+        raise ValueError('GEPA resume requires the original runner and library versions')
     expected = resume_fingerprint(directory, manifest)
     current = fingerprint(Path(manifest['data_dir']))
     changed = {p for p in set(expected) | set(current) if expected.get(p) != current.get(p)}
@@ -156,16 +210,21 @@ def upgrade_runner(directory):
     print('Runner upgrade recorded; original manifest and completed evaluations retained.', flush=True)
 
 
-def prepare(directory, cfg, data_dir):
+def prepare(directory, cfg, data_dir, *, config_source=None):
     directory.mkdir(parents=True, exist_ok=False)
     evaluator = Evaluator(data_dir)
     tasks = select_tasks(data_dir, limit=None)
     for task in tasks:
         task_message(task, data_dir)
         evaluator.references(task['instance_id'])
-    splits = [make_split(tasks, seed, cfg['train_fraction'], cfg['split_mode']) for seed in cfg['split_seeds']]
+    splits = experiment_splits(tasks, cfg)
     save(directory/'split.json', splits)
     save(directory/'config.json', cfg)
+    original_config_hash = None
+    if cfg['arms'] == GEPA_ARMS and config_source is not None:
+        content = Path(config_source).read_bytes()
+        (directory/'config.toml').write_bytes(content)
+        original_config_hash = hashlib.sha256(content).hexdigest()
     version = current_version(ROOT)
     save(directory/'initial-version.json', version)
     def command(*args):
@@ -173,16 +232,35 @@ def prepare(directory, cfg, data_dir):
             return subprocess.check_output(args, cwd=ROOT, text=True).strip()
         except (OSError, subprocess.CalledProcessError):
             return None
+    gepa = cfg['arms'] == GEPA_ARMS
+    planned = [dict(split_seed=s['seed'], replicate_id=r, arm=a,
+                    **({'search_seed':search_seed(s['seed'], r), 'run_id':f"{directory.name}:{s['seed']}:{r}:{a}"}
+                       if gepa else {}))
+               for s in splits for r in range(cfg['replicates']) for a in cfg['arms']]
     save(directory/'manifest.json', dict(experiment_id=directory.name, config_sha256=digest(cfg),
         files=fingerprint(data_dir), git_sha=command('git','rev-parse','HEAD'),
         git_dirty=command('git','status','--porcelain'), python=platform.python_version(),
-        node=command(str(ROOT/'node_modules/node/bin/node'),'--version'),
+        node=node_version(),
         initial_agent_sha256=version_hash(version), data_dir=str(data_dir.resolve()),
         runtime=tomllib.loads((ROOT/'.pi/roles.toml').read_text()),
         cost_allocation='Each arm pays its own baseline and checkpoint evaluation; no shared model executions.',
-        planned_runs=[dict(split_seed=s['seed'], replicate_id=r, arm=a) for s in splits
-                      for r in range(cfg['replicates']) for a in cfg['arms']]))
+        planned_runs=planned, **({'gepa_version':package_version('gepa'), 'planned_runs_sha256':digest(planned),
+                                 'original_config_sha256':original_config_hash,
+                                 'splits_sha256':digest(splits),
+                                 'python_packages':installed_packages()} if gepa else {})))
     save(directory/'state.json', {'status':'prepared', 'training_frozen':False, 'arms':{}})
+
+
+def installed_packages():
+    from importlib.metadata import distributions
+    return {d.metadata['Name']: d.version for d in distributions()}
+
+
+def node_version():
+    try:
+        return subprocess.check_output([str(ROOT/'node_modules/node/bin/node'), '--version'], cwd=ROOT, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
 
 
 @asynccontextmanager
@@ -234,16 +312,29 @@ class Experiment:
         self.state = read(self.root/'state.json')
         from sql_evolution.retries import RateLimitGate
         self.rate_limit_gate = RateLimitGate()
-        self.workers = {arm: override if override is not None else self.cfg.get(f'{arm}_workers', 4)
-                        for arm, override in [('static',static_workers),('dynamic',dynamic_workers)]}
+        self.workers = {arm: override if override is not None else self.cfg.get(f'{kind}_workers', 4)
+                        for arm, kind, override in zip(self.cfg['arms'], ('static', 'dynamic'),
+                                                      (static_workers, dynamic_workers), strict=True)}
         if any(type(n) is not int or not 1 <= n <= 64 for n in self.workers.values()):
             raise ValueError('Worker counts must be between 1 and 64')
         self.base = read(self.root/'initial-version.json')
         if digest(self.cfg) != self.manifest['config_sha256'] or version_hash(self.base) != self.manifest['initial_agent_sha256']:
             raise ValueError('Configuration or initial version integrity mismatch')
-        expected=[make_split(select_tasks(self.data_dir,limit=None),seed,self.cfg['train_fraction'],self.cfg['split_mode']) for seed in self.cfg['split_seeds']]
+        expected = experiment_splits(select_tasks(self.data_dir, limit=None), self.cfg)
         if read(self.root/'split.json') != expected:
             raise ValueError('Split integrity mismatch')
+        if self.cfg['arms'] == GEPA_ARMS and (
+                digest(expected) != self.manifest['splits_sha256']
+                or digest(self.manifest['planned_runs']) != self.manifest['planned_runs_sha256']
+                or self.manifest['gepa_version'] != package_version('gepa')
+                or self.manifest['python'] != platform.python_version()
+                or self.manifest['node'] != node_version()
+                or self.manifest['python_packages'] != installed_packages()
+                or set(self.workers.values()) != {self.cfg['static_workers']}):
+            raise ValueError('GEPA runtime, split or worker settings differ from the manifest')
+        if original := self.manifest.get('original_config_sha256'):
+            if hashlib.sha256((self.root/'config.toml').read_bytes()).hexdigest() != original:
+                raise ValueError('Original GEPA configuration changed')
 
     def commit(self):
         save(self.root/'state.json', self.state)
@@ -427,7 +518,8 @@ class Experiment:
             experiment_context.reset(token)
             meta['duration_seconds'] = time.monotonic()-started
             save(target/'execution.json', meta)
-            collect(self.root)
+            if self.cfg['arms'] != GEPA_ARMS:
+                collect(self.root)
 
     async def batch(self, dataset, version, directory, meta, cached=None):
         from sql_evolution.batch import BatchEvaluationError
@@ -451,10 +543,14 @@ class Experiment:
         return totals([r for r in collect(self.root) if all(r.get(k)==meta[k] for k in ('split_seed','replicate_id','arm'))
                        and r.get('phase') != 'checkpoint_holdout'])
 
-    async def review_candidate(self, candidate, context, directory, meta, service, stage_errors):
+    async def review_candidate(self, candidate, context, directory, meta, service, stage_errors, identities=None):
         """A rejection is repair feedback; provider 403s never become content decisions."""
         from sql_evolution.retries import forbidden_error
         key = digest(candidate)
+        if identities is not None:
+            task_id = admission_id(meta['event_id'], candidate)
+            if identities.setdefault(task_id, key) != key:
+                raise RuntimeError(f'Conflicting synthetic task ID before review: {task_id}')
         path = directory/f'review-{key}.json'
         if path.exists():
             cached = read(path)
@@ -465,7 +561,12 @@ class Experiment:
         decision = {'question':candidate.get('question','') if isinstance(candidate,dict) else '',
                     'status':'rejected'}
         try:
-            checked = validate_candidates([candidate],{**context,'count':1},service)[0]
+            validation_context = {**context, 'count': 1}
+            if identities is not None:
+                db = candidate.get('db') if isinstance(candidate, dict) else None
+                hashes = context['database_sha256']
+                validation_context['database_sha256'] = {db: hashes[db]} if isinstance(db, str) and db in hashes else {}
+            checked = validate_candidates([candidate], validation_context, service)[0]
             decision['stages'] = ['execution_checked']
             payload = {**candidate,'schema':service.schema(candidate['db'])}
             for retry in range(self.cfg['reviewer_attempts']):
@@ -502,11 +603,14 @@ class Experiment:
                 except (ValueError,KeyError,TypeError,sqlite3.Error) as exc:
                     decision['reason'] = str(exc)
         except (ValueError,KeyError,TypeError,sqlite3.Error) as exc:
+            if identities is not None and isinstance(exc, DatabaseChangedError):
+                raise
             decision['reason'] = str(exc)
         save(path,decision)
         return decision
 
-    async def repair_candidate(self,candidate,decision,context,directory,meta,service,stage_errors,fixed_questions):
+    async def repair_candidate(self,candidate,decision,context,directory,meta,service,stage_errors,fixed_questions,
+                               identities=None):
         """Bounded author revision with durable feedback and independent re-review."""
         origin = digest(candidate)
         own_questions = set()
@@ -565,8 +669,11 @@ class Experiment:
                 if digest(revised[0]) == digest(candidate):
                     raise ValueError('Repair returned the unchanged rejected candidate; address the rejection')
                 new_candidate = revised[0]
-                new_decision = await self.review_candidate(new_candidate,repair_context,directory,meta,service,stage_errors)
+                new_decision = await self.review_candidate(new_candidate,repair_context,directory,meta,service,
+                                                           stage_errors,identities)
             except (ValueError,KeyError,TypeError,OSError) as exc:
+                if identities is not None and isinstance(exc, (DatabaseChangedError, OSError)):
+                    raise
                 new_candidate = candidate
                 new_decision = {'question':question,'status':'rejected','reason':str(exc)}
             entry = {'attempt':attempt+1,'before_sha256':digest(candidate),'after_sha256':digest(new_candidate),
@@ -577,19 +684,37 @@ class Experiment:
             history.append(entry)
         return candidate,decision,history
 
-    async def generation(self, context, version, directory, meta, dataset, iteration):
+    async def generation(self, context, version, directory, meta, dataset, iteration, *, accepted=None, reserved_ids=()):
         finished = directory/'admission.json'
         if finished.exists():
             return read(finished)
         service = DatabaseService(self.data_dir)
-        context = {**context, 'candidate':version, 'optimization': read(directory.parent/'optimization.json'),
+        context = {**context, 'candidate':version,
+            'optimization': accepted['optimization'] if accepted else read(directory.parent/'optimization.json'),
             'url':self.url, 'count':self.cfg['generated_per_iteration'], 'allow_partial': True,
             'max_tool_calls':self.cfg['generation_max_tool_calls'], 'max_turns':self.cfg['generation_max_turns'],
             'databases': sorted({t['db'] for t in dataset['tasks']}),
-            'existing_questions':[t['question'] for t in dataset['tasks']], 'changes':(directory.parent/'changes.diff').read_text()}
-        context['database_sha256'] = {db: hashlib.sha256(service.paths[db].read_bytes()).hexdigest() for db in context['databases']}
+            'existing_questions':[t['question'] for t in dataset['tasks']],
+            'changes':accepted['diff'] if accepted else (directory.parent/'changes.diff').read_text()}
         history_path = directory.parent.parent/'generation-history.json'
-        history = read(history_path) if history_path.exists() else []
+        history = list(accepted['history']) if accepted else read(history_path) if history_path.exists() else []
+        if accepted:
+            context.update(event_id=accepted['event_id'], train_snapshot_sha256=dataset['sha256'],
+                           databases=accepted['databases'])
+        if accepted:
+            context['database_sha256'] = {
+                db: self.manifest['files'][str(service.paths[db].resolve())] for db in context['databases']}
+        else:
+            context['database_sha256'] = {}
+            for db in context['databases']:
+                with service.paths[db].open('rb') as stream:
+                    context['database_sha256'][db] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        historical_questions = {question_key(h['question']) for h in history}
+        event_questions = []
+        identities = None
+        if accepted:
+            identities = dict.fromkeys([*dataset['provenance'], *reserved_ids])
+            identities.update({i: digest(ref) for i, ref in dataset['references'].items()})
         context['existing_questions'] += [h['question'] for h in history]
         context['rejection_history'] = history
         admitted, rejected, stage_errors = [], [], []
@@ -628,24 +753,31 @@ class Experiment:
                     raise
                 stage_errors.append(self.phase_failure('generator_artifacts',exc,attempt_dir/'artifact-failure.json'))
                 candidates = []
-            for n, candidate in enumerate(candidates):
+            for candidate in candidates:
+                if len(admitted) == self.cfg['generated_per_iteration']:
+                    break
                 original_key = digest(candidate)
                 question = candidate.get('question','') if isinstance(candidate,dict) else ''
+                if not isinstance(question, str):
+                    question = ''
                 if question_key(question) in seen:
                     decision = {'question':question,'status':'rejected','reason':'duplicate_accumulated_train_or_generation'}
                 else:
-                    decision = await self.review_candidate(candidate,context,directory,meta,service,stage_errors)
+                    decision = await self.review_candidate(candidate,context,directory,meta,service,stage_errors,identities)
                 fixed_questions = {question_key(t['question']) for t in dataset['tasks']}
                 fixed_questions.update(question_key(a['task']['question']) for a in admitted)
+                if accepted:
+                    fixed_questions.update(historical_questions | seen)
                 candidate,decision,repairs = await self.repair_candidate(candidate,decision,context,directory,
-                    meta,service,stage_errors,fixed_questions)
+                    meta,service,stage_errors,fixed_questions,identities)
                 decision = {**decision,'repair_history':repairs,'original_candidate_sha256':original_key}
                 key = digest(candidate)
                 seen.add(question_key(question))
                 if isinstance(candidate,dict) and isinstance(candidate.get('question'),str):
                     seen.add(question_key(candidate['question']))
                 # Deterministic IDs make a resumed admission idempotent.
-                task_id = 'syn-'+digest([meta['split_seed'],meta['replicate_id'],iteration,key])[:24]
+                task_id = (admission_id(accepted['event_id'], candidate) if accepted else
+                           'syn-'+digest([meta['split_seed'],meta['replicate_id'],iteration,key])[:24])
                 if decision['status'] == 'admitted':
                     admitted.append({'task':{'instance_id':task_id,'db':candidate['db'],'question':candidate['question']},
                         'reference':candidate, 'provenance':{'source':'synthetic','parent_failure_ids':candidate['parent_failure_ids'],
@@ -655,6 +787,11 @@ class Experiment:
                     rejected.append(decision)
                 if isinstance(candidate,dict) and isinstance(candidate.get('question'),str):
                     context['existing_questions'].append(candidate['question'])
+                    if accepted:
+                        event_questions.append(candidate['question'])
+                if accepted and question:
+                    event_questions.append(question)
+                    context['existing_questions'].append(question)
                 history.append(decision)
             if len(admitted) >= self.cfg['generated_per_iteration']:
                 break
@@ -663,8 +800,12 @@ class Experiment:
                  'repair_attempts':sum(len(a['provenance']['review'].get('repair_history',[])) for a in admitted)
                      + sum(len(r.get('repair_history',[])) for r in rejected),
                  'repaired_admitted':sum(bool(a['provenance']['review'].get('repair_history')) for a in admitted)}
+        if accepted:
+            value.update(event_id=accepted['event_id'], train_before_sha256=dataset['sha256'],
+                         questions=list(dict.fromkeys(event_questions)))
         save(finished, value)
-        save(history_path, history)
+        if not accepted:
+            save(history_path, history)
         return value
 
     async def train(self, split, replicate, arm):
@@ -806,6 +947,9 @@ class Experiment:
     async def run(self, service_url=None):
         if fingerprint(self.data_dir) != resume_fingerprint(self.root, self.manifest):
             raise ValueError('Code, runtime, locks or data changed since experiment creation')
+        if self.cfg['arms'] == GEPA_ARMS:
+            from sql_evolution.gepa_experiment import run_comparison
+            return await run_comparison(self, service_url)
         splits = read(self.root/'split.json')
         settings_path = self.root/'execution-settings.json'
         settings = read(settings_path) if settings_path.exists() else []
@@ -880,9 +1024,10 @@ async def launch(args):
         if args.config and configuration(args.config) != read(directory/'config.json'):
             raise ValueError('Resume configuration differs')
     else:
-        cfg=configuration(args.config or ROOT/'configs/comparison.toml')
+        source = args.config or ROOT/'configs/comparison.toml'
+        cfg=configuration(source)
         directory=(args.output_dir or ROOT/'runs'/('comparison-'+uuid4().hex[:12])).resolve()
-        prepare(directory,cfg,Path(cfg.get('data_dir',DEFAULT_DATA)))
+        prepare(directory,cfg,Path(cfg.get('data_dir',DEFAULT_DATA)),config_source=source)
     lock=(directory/'runner.lock').open('a')
     try:
         try:

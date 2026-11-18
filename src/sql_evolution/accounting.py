@@ -1,9 +1,10 @@
 """Execution-level accounting, preserving unknown and partial provider usage."""
 import json
+import math
 from sql_evolution.datasets import read, save
 
 
-def collect(root):
+def collect(root, *, publish=True):
     records = []
     seen = set()
     for marker in sorted(root.rglob('execution.json')):
@@ -43,16 +44,19 @@ def collect(root):
             'usage': usage, 'usage_status':'complete' if complete else 'partial_or_unknown',
             'cost_usd': cost, 'known_cost_usd': subtotal or 0, 'cost_status': 'known' if cost is not None else 'unknown',
             'trace_id': result.get('trace_id'), 'artifact_path': str(directory),
-            'tool_calls': result.get('tool_calls', 0), 'sql_calls':sql_calls})
-    save(root / 'ledger.json', records)
+            'tool_calls': result.get('tool_calls', 0), 'sql_calls':sql_calls,
+            'model_calls_observed': result.get('turns', 0)})
+    if publish:
+        save(root / 'ledger.json', records)
     return records
 
 
 def totals(records):
-    known = sum(r.get('known_cost_usd', r.get('cost_usd') or 0) for r in records)
+    known = math.fsum(r.get('known_cost_usd', r.get('cost_usd') or 0) for r in records)
     unknown = sum(r.get('cost_usd') is None for r in records)
     return {'cost_usd': None if unknown else known, 'known_cost_usd': known,
             'unknown_executions': unknown, 'executions': len(records),
             'tokens': sum(r.get('usage', {}).get('totalTokens', 0) for r in records),
+            'model_calls_observed': sum(r.get('model_calls_observed', 0) for r in records),
             'wall_seconds': sum(r.get('duration_seconds', 0) for r in records),
             'sql_calls': sum(r.get('sql_calls', 0) for r in records)}

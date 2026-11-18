@@ -14,15 +14,24 @@ import sys
 from uuid import uuid4
 
 from sql_evolution.artifacts import load_version, validate_version, version_hash
+from sql_evolution.datasets import digest
 from sql_evolution.optimizer import validate_context as validate_optimizer_context
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA
+
+
+class DatabaseChangedError(ValueError):
+    """The task database no longer matches the generation context."""
 
 
 def question_key(question: str) -> str:
     # Explicit shared whitespace alphabet, identical to generator-tools.mjs.
     whitespace = r"[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+"
     return re.sub(whitespace, " ", question.lower()).strip(" ").rstrip(".?!")
+
+
+def admission_id(event_id, candidate):
+    return 'syn-' + digest([event_id, digest(candidate)])[:24]
 
 
 def validate_context(context: dict) -> None:
@@ -73,8 +82,9 @@ def validate_candidates(candidates: list[dict], context: dict, service: Database
     if not isinstance(candidates, list) or len(candidates) != context["count"]:
         raise ValueError("Generator must produce exactly count candidates")
     for db, digest in context["database_sha256"].items():
-        if hashlib.sha256(service.paths[db].read_bytes()).hexdigest() != digest:
-            raise ValueError("Database changed during generation")
+        with service.paths[db].open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                raise DatabaseChangedError("Database changed during generation")
     seen = {question_key(q) for q in context["existing_questions"]}
     failures = {c["instance_id"]: c for c in context["cases"] if c["evaluation"]["score"] == 0}
     validated = []
@@ -95,6 +105,8 @@ def validate_candidates(candidates: list[dict], context: dict, service: Database
         if case["difficulty"] not in ("easy", "medium", "hard"):
             raise ValueError("Invalid difficulty")
         key = question_key(case["question"])
+        if not key:
+            raise ValueError("Candidate needs a nonempty normalized question")
         if key in seen:
             raise ValueError("Duplicate development question")
         seen.add(key)

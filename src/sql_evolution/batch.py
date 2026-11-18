@@ -11,6 +11,10 @@ from sql_evolution.progress import log_progress
 from sql_evolution.loop import SYNTHETIC_METRIC, compare_rows
 
 
+class BatchEvaluationError(RuntimeError):
+    """No valid score exists: keep the solver answer and retry local evaluation."""
+
+
 def summary(records, provenance):
     def score(rows):
         valid = bool(rows) and all(r.get('score') in (0, 1) for r in rows)
@@ -74,10 +78,12 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
                     max_tool_calls,max_turns,manifest['dataset_sha256']])
         directory = output_dir/i
         record_path = directory/'evaluation.json'
+        evaluation_attempt = 1
         if record_path.exists():
             record = read(record_path)
             if record.get('score') in (0, 1):
                 return record, False
+            evaluation_attempt = record.get('evaluation_attempt',1) + 1
         if cached and i in cached:
             if not environment_hash or not (cached[i]/'cache-key.json').exists() or read(cached[i]/'cache-key.json') != key:
                 raise ValueError('Cached evaluation identity mismatch')
@@ -128,13 +134,15 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
                         record.update(score=None, status='evaluation_error', error=str(exc))
             return record
         record = await asyncio.to_thread(evaluate)
-        record.update(evaluation_id=digest([str(output_dir), i, result.get('run_id')]),
+        record.update(evaluation_id=digest([str(output_dir), i, result.get('run_id'),evaluation_attempt]),
+                      evaluation_attempt=evaluation_attempt,
                       trace_id=result.get('trace_id'), execution_id=result.get('execution_id'))
         save(record_path, record)
+        save(directory/'evaluations'/f'{evaluation_attempt}.json',record)
         from sql_evolution.tracing import enqueue_scores
         enqueue_scores(output_dir, record)
         if record['score'] is None:
-            raise RuntimeError('Evaluation infrastructure error: ' + i)
+            raise BatchEvaluationError('Evaluation infrastructure error: ' + i)
         return record, True
 
     queue = asyncio.Queue()

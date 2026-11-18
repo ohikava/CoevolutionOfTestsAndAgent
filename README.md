@@ -516,8 +516,10 @@ HTTP 408/500/502/503/504) get up to `network_max_attempts=3` attempts per call,
 with exponential delays starting at `network_retry_delay_seconds=2.0` (2s, 4s).
 Each retry has a separate execution ID and retains partial/unknown costs in the
 ledger. Authentication/payment errors, invalid configuration, SQL failures and
-solver budget exhaustion are not retried. Exhausted retries interrupt that arm;
-other arms retain their results, and holdout stays behind the training barrier.
+solver budget exhaustion are not retried as network failures. With the default
+`failure_policy="continue"`, exhausted network retry batches enter recovery waiting
+and retry the saved stage. Other workers retain their results, and holdout stays
+behind the training barrier.
 
 To continue an existing experiment, stop its old process with Ctrl+C, wait for it
 to exit, then use `--resume` rather than starting another `--config` run. Valid
@@ -532,8 +534,8 @@ uv run --locked --env-file .env python -m sql_evolution.experiment \
   --resume runs/comparison-EXPERIMENT_ID --upgrade-runner --langfuse
 ```
 
-`--upgrade-runner` only permits changes to experiment/batch/progress/retry Python
-modules. It records exact old/new hashes and the retry defaults in
+`--upgrade-runner` permits changes to experiment/batch/progress/retry/Pi Python
+modules, reporting, and optimizer/generator tool extensions for completion recovery. It records exact old/new hashes and the retry defaults in
 `runner-upgrades.json`, preserving the original manifest, config, dataset and
 cache identities. Changes to model instructions, role runtime, SQL tools,
 evaluators, dependencies or data still block resume. Later restarts with the same
@@ -563,7 +565,8 @@ HTTP 429 / Too Many Requests has a separate attempt budget. The runner logs
 Already running requests can finish. The fallback delay grows 30s, 60s, 120s,
 240s, then up to 300s; a longer provider `Retry-After` is respected when available
 as a header or serialized numeric field in Pi's error. After ten rate-limited
-attempts that question interrupts its arm; completed sibling answers remain saved.
+attempts the default continuation policy starts another cooldown/retry batch;
+completed sibling answers remain saved.
 Rate-limit retries do not consume the ordinary network-error retry budget.
 
 Override worker counts on the command line, including when resuming a frozen
@@ -582,3 +585,51 @@ failure and resumes only the missing questions. Progress tables continue to prin
 after every five newly completed questions, regardless of completion order.
 Under parallel execution, ledger `wall_seconds` remains the sum of individual
 execution durations; it is not the elapsed duration of the concurrent experiment.
+
+Optimizer completion is mandatory, but an early model stop no longer immediately
+abandons its work. The optimizer reserves up to three accepted tool actions for
+editing and finalization: queued read requests beyond the exploration quota are
+denied without consuming that reserve or terminating the session. Denied proposals
+remain in tool traces and usage accounting; only accepted actions consume the
+optimizer tool budget. An invalid completion attempt can be corrected.
+
+If the model settles without `finish_optimization`, the runner logs `[completion]`
+and prompts the **same live session** to finish (at most two reminders and two extra
+assistant turns within the existing runtime timeout). The candidate is preserved,
+extra case reads are disabled, and all new model usage is counted. No diagnosis or
+success marker is fabricated. A persistent refusal is reported as a failed role and handled by the stage recovery
+policy; provider outages enter recovery waiting. The policy is saved in the optimizer execution manifest and
+in runner-upgrade audit records. Already terminated optimizer processes cannot be
+continued in memory; resume starts a new optimizer attempt while retaining completed
+solver evaluations and prior failure artifacts.
+
+Runtime continuation is now the default (`failure_policy="continue"`,
+`recovery_wait_seconds=30.0`), including for older configs without those fields:
+
+- Optimizer failure: recover a structurally valid saved candidate if present,
+  otherwise retain the parent. Independently evaluate any recovered change on
+  the same train snapshot. Missing model diagnosis/effect stay null and are
+  explicitly labeled; harness-supplied parent failure IDs are not model evidence.
+- Generator failure or exhausted budget: salvage saved candidates, run the normal
+  execution/semantic checks, and continue with the admitted partial set, including
+  zero. Saved failed generations from earlier runner versions can be recovered
+  without buying a new generation call.
+- Reviewer failure: bound review attempts, reject the affected candidate, and
+  continue the round. No unreviewed task enters train.
+- Provider outage or 429: keep waiting and retrying after each bounded retry batch;
+  do not score service failures as wrong SQL. Ctrl+C remains effective.
+- Evaluator failure: repeat local evaluation using the saved solver answer.
+  Each measurement attempt has a separate evaluation ID and local history; no
+  correctness score is fabricated for an invalid measurement.
+- Other runtime stage faults: an arm supervisor logs a recovery event and resumes
+  from durable task/stage/checkpoint artifacts. Telemetry delivery errors remain
+  pending and do not abort training.
+
+`recovery-events.jsonl`, stage `failure.json`/`stage-outcome.json`, and checkpoint
+`optimizer_status`, `generation_status`, `phase_failures`, `generation_errors`
+retain failure evidence. CSV/JSON reports include degraded-round counts and
+`has_partial_stages`; complete evaluation is distinct from successful execution of
+every training role. These counters must be reported when interpreting the paper's
+results. Configuration/data-integrity preflight still rejects an invalid experiment;
+an unrecoverable external service remains visibly waiting until restored or stopped.
+`failure_policy="strict"` retains the prior interrupt-on-error behavior for diagnostics.

@@ -39,7 +39,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.reject_review=False
 
     def config(self, **overrides):
-        return {**DEFAULTS,'replicates':1,'max_iterations':3,'checkpoint_iterations':[0,1,2,3],
+        return {**DEFAULTS,'failure_policy':'strict','replicates':1,'max_iterations':3,'checkpoint_iterations':[0,1,2,3],
                 'generated_per_iteration':1,**overrides}
 
     async def fake(self,role,message,*,run_dir,**kwargs):

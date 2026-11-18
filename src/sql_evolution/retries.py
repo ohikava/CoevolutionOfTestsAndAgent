@@ -4,6 +4,7 @@ import re
 
 
 def transient_error(error):
+    error = getattr(error, "cause", error)
     message = str(error).lower()
     if any(text in message for text in (
         'budget exhausted', 'without submitting sql', 'invalid api key',
@@ -28,13 +29,15 @@ def transient_error(error):
             'timed out', 'timeout', 'econnreset', 'econnrefused', 'enotfound',
             'eai_again', 'fetch failed', 'connection reset', 'connection refused',
             'connect error', 'connection error', 'network error', 'network unavailable',
-            'rate limit', 'too many requests', 'service unavailable', 'provider unavailable',
+            'rate limit', 'too many requests', 'service unavailable', 'provider unavailable', 'provider failed', 'provider error',
+            'internal server error', 'bad gateway', 'gateway timeout',
             'overloaded', 'temporary failure in name resolution',
         )
     ))
 
 
 def rate_limited(error):
+    error = getattr(error, 'cause', error)
     code = getattr(error, 'status_code', None) or getattr(error, 'code', None)
     response = getattr(error, 'response', None)
     code = code or getattr(response, 'status_code', None)
@@ -48,6 +51,7 @@ def retry_after_seconds(error):
     from datetime import datetime, timezone
     from email.utils import parsedate_to_datetime
     import math
+    error = getattr(error, "cause", error)
     response = getattr(error, 'response', None)
     headers = getattr(error, 'headers', None) or getattr(response, 'headers', None) or {}
     value = next((v for k, v in headers.items() if k.lower() == 'retry-after'), None)
@@ -84,3 +88,24 @@ class RateLimitGate:
     async def wait(self):
         while (remaining := self.not_before - self.clock()) > 0:
             await self.sleep(remaining)
+
+
+class RoleExecutionError(RuntimeError):
+    """A failed model role with durable artifacts; distinct from harness/data errors."""
+    def __init__(self, role, cause, directory):
+        super().__init__(str(cause) or type(cause).__name__)
+        self.role = role
+        self.cause = cause
+        self.directory = directory
+
+    def artifact(self, name):
+        path = self.directory/name
+        return path if path.exists() else self.directory/'pi'/name
+
+
+def behavior_failure(error):
+    message = str(error).lower()
+    return any(text in message for text in (
+        'budget exhausted', 'without finish_', 'without submitting sql',
+        'without a text answer', 'without an assistant message', 'pi run aborted',
+    ))

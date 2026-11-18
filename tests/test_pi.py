@@ -118,6 +118,71 @@ class PiTests(unittest.IsolatedAsyncioTestCase):
                 await _execute([sys.executable, str(script)], os.environ.copy(),
                                Path(directory), 'task', False, 3, max_turns=1)
 
+    async def optimizer_completion(self, directory, mode):
+        from sql_evolution.artifacts import current_version
+        from sql_evolution.pi import ROOT
+        directory = Path(directory)
+        version = current_version(ROOT)
+        (directory/'candidate.json').write_text(json.dumps(version))
+        (directory/'optimizer-context.json').write_text('{}')
+        tools = ['read_case','read_tool_result','update_prompt','upsert_skill',
+                 'delete_skill','update_tool_description','finish_optimization']
+        (directory/'optimizer-tools-ready.json').write_text(json.dumps({'tools':tools}))
+        script = directory/'completion.py'
+        script.write_text(r'''import json,sys,os
+from pathlib import Path
+messages=[]
+prompts=0
+for line in sys.stdin:
+    req=json.loads(line)
+    kind=req['type']
+    data={}
+    if kind=='get_state': data={'model':{'id':'fake'}}
+    if kind=='get_messages': data={'messages':messages}
+    print(json.dumps({'type':'response','id':req['id'],'success':True,'data':data}),flush=True)
+    if kind=='prompt':
+        prompts+=1
+        with open('prompts.jsonl','a') as out: out.write(json.dumps({'pid':os.getpid(),'message':req['message']})+'\n')
+        candidate=json.loads(Path('candidate.json').read_text())
+        if prompts==1:
+            candidate['prompt']+='\nPreserved optimizer improvement.'
+            Path('candidate.json').write_text(json.dumps(candidate))
+        elif MODE=='finish':
+            assert candidate['prompt'].endswith('Preserved optimizer improvement.')
+            assert Path('optimizer-finalization.json').exists()
+            Path('optimization.json').write_text(json.dumps({'diagnosis':'Budget management',
+                'evidence_ids':['local001'],'expected_effect':'Submit within budget'}))
+        message={'role':'assistant','stopReason':'stop','content':[{'type':'text','text':'Diagnosis in prose'}],
+                 'usage':{'totalTokens':10,'cost':{'total':.01}}}
+        messages.append(message)
+        print(json.dumps({'type':'turn_start'}),flush=True)
+        print(json.dumps({'type':'message_end','message':message}),flush=True)
+        print(json.dumps({'type':'agent_settled','aborted':False}),flush=True)
+'''.replace('MODE',repr(mode)))
+        return await _execute([sys.executable,str(script)],os.environ.copy(),directory,'Optimize',False,3,max_turns=1)
+
+    async def test_missing_optimizer_finish_is_requested_in_same_session_preserving_edits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result=await self.optimizer_completion(directory,'finish')
+            self.assertEqual(result['completion_reminders'],1)
+            self.assertEqual(result['turns'],2)
+            self.assertEqual(result['usage']['totalTokens'],20)
+            prompts=[json.loads(line) for line in (Path(directory)/'prompts.jsonl').read_text().splitlines()]
+            self.assertEqual(len({p['pid'] for p in prompts}),1)
+            self.assertIn('finish_optimization',prompts[1]['message'])
+            self.assertIn('Budget management',result['answer'])
+
+    async def test_optimizer_completion_reminders_are_bounded_and_never_fake_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError,'after 2 completion reminders'):
+                await self.optimizer_completion(directory,'never')
+            self.assertFalse((Path(directory)/'optimization.json').exists())
+            self.assertEqual(len((Path(directory)/'prompts.jsonl').read_text().splitlines()),3)
+            result={}
+            from sql_evolution.pi import _recover_usage
+            _recover_usage(Path(directory),result)
+            self.assertEqual(result['usage']['totalTokens'],30)
+
     async def test_failed_run_retains_reported_usage(self):
         async def fail(command, env, run_dir, *args, **kwargs):
             event = {'type': 'message_end', 'message': {'role': 'assistant', 'text': 'a\u2028b',

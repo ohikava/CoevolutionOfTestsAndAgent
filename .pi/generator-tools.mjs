@@ -1,5 +1,5 @@
 // Narrow, read-only database tools and a fixed candidate artifact; no model paths.
-import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "typebox";
 
@@ -13,6 +13,15 @@ export default function (pi) {
   let explorationSinceSave = 0;
   let sqlRequests = 0;
   const explorationLimit = 8;
+  function finalizing() {
+    return calls >= context.max_tool_calls - 1 || turns >= context.max_turns - 1
+      || existsSync(join(dir, "generator-finalization.json"));
+  }
+  function activeTools() {
+    if (finalizing()) return ["finish_generation"];
+    if (explorationSinceSave >= explorationLimit) return ["add_case", "finish_generation"];
+    return names;
+  }
   const text = (maxLength = 60000) => Type.String({ minLength: 1, maxLength });
   const normalize = q => q.toLowerCase().replace(/[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/gu, " ").replace(/^ +| +$/g, "").replace(/[.?!]+$/, "");
   const seen = new Set(context.existing_questions.map(normalize));
@@ -44,6 +53,9 @@ export default function (pi) {
         const requestsBefore = sqlRequests;
         try {
           if (finished) throw new Error("Generation already finished");
+          if (name !== "finish_generation" && finalizing()) {
+            throw new Error("The remaining budget is reserved for finish_generation; finish with the saved partial set now.");
+          }
           if (++calls > context.max_tool_calls) throw new Error("Tool budget exhausted");
           if (["read_case", "get_schema", "execute_sql"].includes(name)) {
             if (explorationSinceSave >= explorationLimit) {
@@ -63,12 +75,10 @@ export default function (pi) {
           turns_remaining: Math.max(0, context.max_turns - turns), saved: candidates.length,
           requested: context.count, exploration_calls_before_save: Math.max(0, explorationLimit - explorationSinceSave),
           next_action: explorationSinceSave >= explorationLimit ? "Call add_case now" : "Work on one case, save it, then explore the next" };
-        if (!finished && explorationSinceSave >= explorationLimit) pi.setActiveTools(["add_case", "finish_generation"]);
-        else if (!finished) pi.setActiveTools(names);
-        if (!finished && calls >= context.max_tool_calls - 1) pi.setActiveTools(["finish_generation"]);
+        if (!finished) pi.setActiveTools(activeTools());
         appendFileSync(join(dir, "generator-tools.jsonl"), JSON.stringify({ tool: name, sql_requests: sqlRequests - requestsBefore, arguments: args, result, isError }) + "\n");
         return { content: [{ type: "text", text: JSON.stringify(result) }], details: result, isError,
-          terminate: finished || calls >= context.max_tool_calls };
+          terminate: finished };
         } finally { release(); }
       } });
   }
@@ -128,6 +138,7 @@ export default function (pi) {
     writeFileSync(join(dir, "generator-tools-ready.json"), JSON.stringify({ tools: pi.getActiveTools() }));
   });
   pi.on("turn_start", () => {
-    if (++turns >= context.max_turns - 1) pi.setActiveTools(["finish_generation"]);
+    turns++;
+    pi.setActiveTools(activeTools());
   });
 }

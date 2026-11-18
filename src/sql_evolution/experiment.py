@@ -29,6 +29,7 @@ from sql_evolution.generator import question_key, validate_candidates
 from sql_evolution.optimizer import build_context, compare_evaluations
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DEFAULT_DATA, DatabaseService
+from sql_evolution.retries import RoleExecutionError, behavior_failure
 
 DEFAULTS = dict(arms=['static', 'dynamic'], split_seeds=[42], replicates=3,
     split_mode='task', train_fraction=.8, training_protocol='fixed_horizon',
@@ -36,7 +37,7 @@ DEFAULTS = dict(arms=['static', 'dynamic'], split_seeds=[42], replicates=3,
     target_operator='>=', min_stable_checkpoints=3, generated_per_iteration=3,
     update_policy='always_valid', max_tool_calls=20, max_turns=12,
     generation_max_tool_calls=40, generation_max_turns=20, reviewer_attempts=2,
-    generation_attempts=1, static_workers=4, dynamic_workers=4,
+    generation_attempts=1, failure_policy='continue', recovery_wait_seconds=30.0, static_workers=4, dynamic_workers=4,
     rate_limit_max_attempts=10, rate_limit_wait_seconds=30.0, rate_limit_max_wait_seconds=300.0, network_max_attempts=3, network_retry_delay_seconds=2.0, logging_mode='metadata', semantic_validation_policy='independent_sql')
 
 
@@ -59,6 +60,11 @@ def configuration(path):
     delay = cfg['network_retry_delay_seconds']
     if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
         raise ValueError('network_retry_delay_seconds must be between 0 and 60')
+    if cfg['failure_policy'] not in ('continue', 'strict'):
+        raise ValueError('failure_policy must be continue or strict')
+    recovery_wait = cfg['recovery_wait_seconds']
+    if isinstance(recovery_wait, bool) or not isinstance(recovery_wait, (int,float)) or not math.isfinite(recovery_wait) or recovery_wait < 0:
+        raise ValueError('recovery_wait_seconds must be nonnegative and finite')
     for key in ('static_workers', 'dynamic_workers'):
         if type(cfg[key]) is not int or not 1 <= cfg[key] <= 64:
             raise ValueError(f'{key} must be between 1 and 64')
@@ -90,10 +96,13 @@ def fingerprint(data_dir):
     return {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(set(files)) if p.is_file()}
 
 
-# Only orchestration/progress modules may be explicitly upgraded on resume.
-# Model instructions, SQL tooling, evaluators, data and frozen cache identities stay strict.
+# Explicit upgrades cover orchestration and optimizer completion handling.
+# Model instructions, solver SQL tooling, evaluators, data and frozen cache identities stay strict.
 RUNNER_UPGRADE_FILES = {str((ROOT/'src/sql_evolution'/name).resolve()) for name in
-                        ('experiment.py', 'batch.py', 'progress.py', 'retries.py')}
+                        ('experiment.py', 'batch.py', 'progress.py', 'retries.py', 'pi.py')}
+RUNNER_UPGRADE_FILES.add(str((ROOT/'.pi/optimizer-tools.mjs').resolve()))
+RUNNER_UPGRADE_FILES.add(str((ROOT/'.pi/generator-tools.mjs').resolve()))
+RUNNER_UPGRADE_FILES.add(str((ROOT/'src/sql_evolution/reporting.py').resolve()))
 
 
 def resume_fingerprint(directory, manifest):
@@ -128,11 +137,16 @@ def upgrade_runner(directory):
     path = directory/'runner-upgrades.json'
     history = read(path) if path.exists() else []
     history.append({'created_at': time.time(), 'original_files_sha256':digest(manifest['files']),
-        'reason':'Explicit --upgrade-runner: progress, parallel task workers and shared rate-limit cooldown',
+        'reason':'Explicit --upgrade-runner: orchestration, optimizer completion/reserved tool budget, concurrency and retry recovery',
         'changes':{p:{'before':expected.get(p),'after':current.get(p)} for p in sorted(changed)},
         'retry_defaults':{'network_max_attempts':3,'network_retry_delay_seconds':2.0,
                           'rate_limit_max_attempts':10,'rate_limit_wait_seconds':30.0,'rate_limit_max_wait_seconds':300.0},
-        'worker_defaults':{'static':4,'dynamic':4}})
+        'worker_defaults':{'static':4,'dynamic':4},
+        'failure_policy':'continue', 'recovery_wait_seconds':30.0,
+        'generator_recovery_policy':{'salvage_partial':True,'require_semantic_admission':True,'allow_empty':True},
+        'optimizer_recovery_policy':{'candidate':'last_structurally_valid','missing_diagnosis':None},
+        'optimizer_completion_policy':{'max_reminders':2,'max_extra_turns':2,'reserved_tool_calls':3,
+            'tool_budget':'accepted_actions; denied requests remain in traces'}})
     save(path, history)
     print('Runner upgrade recorded; original manifest and completed evaluations retained.', flush=True)
 
@@ -230,6 +244,40 @@ class Experiment:
     def commit(self):
         save(self.root/'state.json', self.state)
 
+    @property
+    def resilient(self):
+        return self.cfg.get('failure_policy', 'continue') == 'continue'
+
+    def phase_failure(self, role, error, directory):
+        value = {'role':role, 'status':'failed', 'error':str(error),
+                 'artifact_path':str(getattr(error, 'directory', directory))}
+        print(f"[recovery] {role}: {error}; preserving artifacts and continuing", flush=True)
+        save(directory, value)
+        return value
+
+    async def recovery_wait(self, error, metadata, directory):
+        pause = self.cfg.get('recovery_wait_seconds', 30.0)
+        key = f"{metadata.get('split_seed')}:{metadata.get('replicate_id')}:{metadata.get('arm')}"
+        arm = self.state['arms'].setdefault(key, {'status':'training'})
+        if arm.get('status') == 'error':
+            arm['status'] = 'waiting_retry'
+        arm.setdefault('waiting', {})[str(directory)] = {'error':str(error), 'phase':metadata.get('phase'),
+            'task_id':metadata.get('task_id'), 'retry_in_seconds':pause}
+        self.commit()
+        with (self.root/'recovery-events.jsonl').open('a') as output:
+            output.write(json.dumps({'time':time.time(),'metadata':metadata,'error':str(error),
+                                     'directory':str(directory),'retry_in_seconds':pause})+'\n')
+        print(f"[recovery] {metadata.get('arm', 'experiment')} {metadata.get('task_id') or metadata.get('phase')}: "
+              f"{error}; waiting {pause:g}s and retrying saved stage", flush=True)
+        await asyncio.sleep(pause)
+
+    def clear_wait(self, metadata, directory):
+        key = f"{metadata.get('split_seed')}:{metadata.get('replicate_id')}:{metadata.get('arm')}"
+        waiting = self.state['arms'].get(key, {}).get('waiting', {})
+        if str(directory) in waiting:
+            waiting.pop(str(directory))
+            self.commit()
+
     async def execute(self, role, message, directory, *, metadata, **kwargs):
         from sql_evolution.retries import transient_error, rate_limited, retry_after_seconds
         maximum = self.cfg.get('network_max_attempts', 3)
@@ -237,15 +285,28 @@ class Experiment:
         rate_maximum = self.cfg.get('rate_limit_max_attempts', 10)
         rate_base = self.cfg.get('rate_limit_wait_seconds', 30.0)
         rate_cap = self.cfg.get('rate_limit_max_wait_seconds', 300.0)
+        # Reuse partial artifacts from an earlier exhausted role instead of buying a restart.
+        if self.resilient and role in ('optimizer','generator','reviewer') and not (directory/'completed.json').exists():
+            prior = sorted(directory.glob('attempt-*'))
+            if prior:
+                result_path = prior[-1]/'result.json'
+                if not result_path.exists():
+                    result_path = prior[-1]/'pi/result.json'
+                if result_path.exists():
+                    saved = read(result_path)
+                    if saved.get('status') == 'error' and behavior_failure(saved.get('error','')):
+                        raise RoleExecutionError(role, RuntimeError(saved['error']), prior[-1])
         network_attempt = 1
         rate_attempt = 1
         while True:
             await self.rate_limit_gate.wait()
             try:
-                return await self._execute_attempt(role, message, directory,
+                outcome = await self._execute_attempt(role, message, directory,
                     metadata={**metadata, 'network_attempt':network_attempt,
                               'network_max_attempts':maximum, 'rate_limit_attempt':rate_attempt,
                               'rate_limit_max_attempts':rate_maximum}, **kwargs)
+                self.clear_wait(metadata, directory)
+                return outcome
             except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
                 who = f"{metadata.get('arm', role)} {metadata.get('task_id') or metadata.get('phase', role)}"
                 if rate_limited(exc):
@@ -255,11 +316,23 @@ class Experiment:
                     print(f"[rate-limit] HTTP 429 / Too Many Requests: {who}; "
                           f"all workers pause for {pause:g}s; attempt {rate_attempt}/{rate_maximum}", flush=True)
                     if rate_attempt >= rate_maximum:
-                        raise
+                        if not self.resilient:
+                            raise
+                        print('[recovery] rate-limit retry batch exhausted; cooldown continues, branch remains active',flush=True)
+                        rate_attempt = 0
                     rate_attempt += 1
                     continue
                 if not transient_error(exc) or network_attempt >= maximum:
-                    raise
+                    if not self.resilient:
+                        raise
+                    if isinstance(exc, RoleExecutionError) and role in ('optimizer','generator','reviewer') and not transient_error(exc):
+                        # Operational role failure is handled by its stage, never passed off as success.
+                        text = str(exc).lower()
+                        if not any(s in text for s in ('api key','api_key','unauthorized','forbidden','credits','funds','payment','authentication')):
+                            raise
+                    await self.recovery_wait(exc, metadata, directory)
+                    network_attempt = 1
+                    continue
                 pause = min(60, delay * 2 ** (network_attempt - 1))
                 print(f"[retry] {who}: {type(exc).__name__}: {exc}; "
                       f"retry {network_attempt + 1}/{maximum} in {pause:g}s", flush=True)
@@ -315,9 +388,14 @@ class Experiment:
             save(done, {'result':result, 'execution_dir':str(target)})
             return result, target
         except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
-            if (runtime_dir/'result.json').exists():
-                save(target/'result.json', read(runtime_dir/'result.json'))
-            for name in ('events.jsonl', 'sql-tools.jsonl', 'generator-tools.jsonl'):
+            try:
+                failed = read(runtime_dir/'result.json') if (runtime_dir/'result.json').exists() else {}
+            except json.JSONDecodeError:
+                failed = {}
+            failed.update(status='error',error=str(exc) or type(exc).__name__)
+            save(target/'result.json',failed)
+            for name in ('events.jsonl', 'sql-tools.jsonl', 'generator-tools.jsonl', 'candidate.json',
+                         'optimization.json', 'candidates.json', 'generation.json'):
                 if (runtime_dir/name).exists():
                     (target/name).write_bytes((runtime_dir/name).read_bytes())
             # Only explicit solver budget/missing-submission failures are scored zero.
@@ -327,7 +405,7 @@ class Experiment:
                 save(target/'result.json', result)
                 save(done, {'result':result, 'execution_dir':str(target)})
                 return result, target
-            raise
+            raise RoleExecutionError(role, exc, target) from exc
         finally:
             session_id.reset(session_token)
             experiment_context.reset(token)
@@ -336,12 +414,22 @@ class Experiment:
             collect(self.root)
 
     async def batch(self, dataset, version, directory, meta, cached=None):
-        return await run_batch(dataset['tasks'], dataset['references'], output_dir=directory,
-            agent_version=version, data_dir=self.data_dir, service_url=self.url, execute=self.execute,
-            metadata={**meta,'dataset_version':dataset['sha256']}, provenance=dataset['provenance'],
-            max_tool_calls=self.cfg['max_tool_calls'], max_turns=self.cfg['max_turns'],
-            langfuse=self.langfuse, cached=cached, environment_hash=digest(self.manifest['files']),
-            workers=self.workers[meta['arm']])
+        from sql_evolution.batch import BatchEvaluationError
+        while True:
+            try:
+                result = await run_batch(dataset['tasks'], dataset['references'], output_dir=directory,
+                    agent_version=version, data_dir=self.data_dir, service_url=self.url, execute=self.execute,
+                    metadata={**meta,'dataset_version':dataset['sha256']}, provenance=dataset['provenance'],
+                    max_tool_calls=self.cfg['max_tool_calls'], max_turns=self.cfg['max_turns'],
+                    langfuse=self.langfuse, cached=cached, environment_hash=digest(self.manifest['files']),
+                    workers=self.workers[meta['arm']])
+                self.clear_wait(meta,directory)
+                return result
+            except BatchEvaluationError as exc:
+                if not self.resilient:
+                    raise
+                await self.recovery_wait(exc, meta, directory)
+
 
     def training_totals(self, meta):
         return totals([r for r in collect(self.root) if all(r.get(k)==meta[k] for k in ('split_seed','replicate_id','arm'))
@@ -362,14 +450,46 @@ class Experiment:
         history = read(history_path) if history_path.exists() else []
         context['existing_questions'] += [h['question'] for h in history]
         context['rejection_history'] = history
-        admitted, rejected = [], []
+        admitted, rejected, stage_errors = [], [], []
         seen = {question_key(q) for q in context['existing_questions']}
         for attempt in range(self.cfg['generation_attempts']):
             context['count'] = self.cfg['generated_per_iteration'] - len(admitted)
-            _, target = await self.execute('generator', 'Generate development cases from this context.\n'+json.dumps({k:v for k,v in context.items() if k not in ('cases','version','candidate')}, ensure_ascii=False),
-                directory/f'generation-{attempt}', metadata={**meta,'phase':'generation'}, generator_context=context, langfuse=self.langfuse)
-            candidates = read(target/'candidates.json') if (target/'candidates.json').exists() else []
+            attempt_dir = directory/f'generation-{attempt}'
+            outcome_path = attempt_dir/'stage-outcome.json'
+            if outcome_path.exists():
+                outcome = read(outcome_path)
+                target = Path(outcome['artifact_path'])
+                if outcome.get('error'):
+                    stage_errors.append(outcome)
+            else:
+                try:
+                    _, target = await self.execute('generator', 'Generate development cases from this context.\n'+json.dumps({k:v for k,v in context.items() if k not in ('cases','version','candidate')}, ensure_ascii=False),
+                        attempt_dir, metadata={**meta,'phase':'generation'}, generator_context=context, langfuse=self.langfuse)
+                    outcome = {'status':'completed','artifact_path':str(target)}
+                except RoleExecutionError as exc:
+                    if not self.resilient:
+                        raise
+                    target = exc.directory
+                    outcome = self.phase_failure('generator',exc,attempt_dir/'failure.json')
+                    outcome['status'] = 'partial'
+                    stage_errors.append(outcome)
+                save(outcome_path,outcome)
+            candidate_path = target/'candidates.json'
+            if not candidate_path.exists():
+                candidate_path = target/'pi/candidates.json'
+            try:
+                candidates = read(candidate_path) if candidate_path.exists() else []
+                if not isinstance(candidates,list):
+                    raise ValueError('Generator candidates must be a list')
+            except (ValueError,OSError) as exc:
+                if not self.resilient:
+                    raise
+                stage_errors.append(self.phase_failure('generator_artifacts',exc,attempt_dir/'artifact-failure.json'))
+                candidates = []
             for n, candidate in enumerate(candidates):
+                if not isinstance(candidate,dict) or not isinstance(candidate.get('question'),str):
+                    rejected.append({'status':'rejected','reason':'invalid_candidate_shape'})
+                    continue
                 key = digest(candidate)
                 review_path = directory/f'review-{key}.json'
                 if question_key(candidate.get('question', '')) in seen:
@@ -385,8 +505,15 @@ class Experiment:
                         decision['stages'] = ['execution_checked']
                         payload = {**candidate, 'schema':service.schema(candidate['db'])}
                         for retry in range(self.cfg['reviewer_attempts']):
-                            response, _ = await self.execute('reviewer', json.dumps(payload, ensure_ascii=False),
-                                directory/f'reviewer-{key}-{retry}', metadata={**meta,'phase':'semantic_validation'}, langfuse=self.langfuse)
+                            try:
+                                response, _ = await self.execute('reviewer', json.dumps(payload, ensure_ascii=False),
+                                    directory/f'reviewer-{key}-{retry}', metadata={**meta,'phase':'semantic_validation'}, langfuse=self.langfuse)
+                            except RoleExecutionError as exc:
+                                if not self.resilient:
+                                    raise
+                                stage_errors.append(self.phase_failure('reviewer',exc,directory/f'reviewer-failure-{key}-{retry}.json'))
+                                decision['reason'] = 'reviewer_failed: ' + str(exc)
+                                continue
                             try:
                                 review = json.loads(response['answer'].strip().removeprefix('```json').removesuffix('```'))
                                 if type(review.get('approved')) is not bool or not isinstance(review.get('reason'), str):
@@ -417,9 +544,10 @@ class Experiment:
                 history.append(decision)
             if len(admitted) >= self.cfg['generated_per_iteration']:
                 break
-        save(history_path, history)
-        value = {'admitted':admitted, 'rejected':rejected, 'generated':len(admitted)+len(rejected)}
+        value = {'admitted':admitted, 'rejected':rejected, 'generated':len(admitted)+len(rejected),
+                 'status':'partial' if stage_errors else 'completed', 'stage_errors':stage_errors}
         save(finished, value)
+        save(history_path, history)
         return value
 
     async def train(self, split, replicate, arm):
@@ -455,23 +583,49 @@ class Experiment:
                 before = records
                 failures = [r for r in before if r['score']==0]
                 status, reason = 'unchanged', 'no_failures'
-                admission = {'admitted':[], 'rejected':[], 'generated':0}
+                admission = {'admitted':[], 'rejected':[], 'generated':0,'status':'skipped_no_failures','stage_errors':[]}
+                optimizer_outcome = {'status':'skipped_no_failures'}
                 if failures:
                     context = build_context(batch)
                     meta = {**meta, 'dataset_version':dataset['sha256'], 'agent_version':version_hash(version)}
                     save(directory/'context.json', context)
-                    _, target = await self.execute('optimizer', 'Improve this solver; read cases as needed.\n'+json.dumps({'version':version,'cases':[{k:c[k] for k in ('instance_id','evaluation','provenance')} for c in context['cases']]}),
-                        directory/'optimizer', metadata={**meta,'iteration':iteration,'phase':'optimization'}, optimizer_context=context, langfuse=self.langfuse)
-                    optimizer_calls += 1
-                    candidate = load_version(target/'candidate.json')
-                    save(directory/'optimization.json', read(target/'optimization.json'))
+                    optimizer_outcome_path = directory/'optimizer-outcome.json'
+                    if optimizer_outcome_path.exists():
+                        optimizer_outcome = read(optimizer_outcome_path)
+                        candidate = optimizer_outcome['candidate']
+                        optimization = optimizer_outcome['optimization']
+                    else:
+                        try:
+                            _, target = await self.execute('optimizer', 'Improve this solver; read cases as needed.\n'+json.dumps({'version':version,'cases':[{k:c[k] for k in ('instance_id','evaluation','provenance')} for c in context['cases']]}),
+                                directory/'optimizer', metadata={**meta,'iteration':iteration,'phase':'optimization'}, optimizer_context=context, langfuse=self.langfuse)
+                            candidate = load_version(target/'candidate.json')
+                            optimization = read(target/'optimization.json')
+                            optimizer_outcome = {'status':'completed'}
+                        except (RoleExecutionError,ValueError,KeyError) as exc:
+                            if not self.resilient:
+                                raise
+                            optimizer_outcome = self.phase_failure('optimizer',exc,directory/'optimizer-failure.json')
+                            candidate = version
+                            if isinstance(exc,RoleExecutionError):
+                                try:
+                                    candidate = load_version(exc.artifact('candidate.json'))
+                                except (ValueError,OSError,KeyError):
+                                    pass
+                            optimizer_outcome['status'] = 'partial_recovered' if candidate != version else 'failed_unchanged'
+                            optimization = {'diagnosis':None,'expected_effect':None,
+                                'evidence_ids':[r['instance_id'] for r in failures],
+                                'evidence_origin':'harness_train_failure_ids; no model diagnosis available',
+                                'completion_status':optimizer_outcome['status'], 'error':str(exc)}
+                        optimizer_outcome.update(candidate=candidate,optimization=optimization)
+                        save(optimizer_outcome_path,optimizer_outcome)
+                    save(directory/'optimization.json', optimization)
                     (directory/'changes.diff').write_text(''.join(difflib.unified_diff(json.dumps(version,indent=2).splitlines(True),json.dumps(candidate,indent=2).splitlines(True))))
                     if candidate != version:
                         status = 'applied'
                         version = candidate
                         batch = directory/'validation'
                         records, score = await self.batch(dataset, version, batch, {**meta,'iteration':iteration,'phase':'candidate_validation'})
-                    reason = None
+                    reason = None if optimizer_outcome['status']=='completed' else optimizer_outcome['status']
                     if arm == 'dynamic':
                         admission = await self.generation(context,version,directory/'generation', {**meta,'iteration':iteration,'agent_version':version_hash(version)},dataset,iteration)
                 comparison = compare_evaluations(before, records)
@@ -492,6 +646,10 @@ class Experiment:
                 checkpoint = dict(iteration=iteration, version=version, agent_hash=version_hash(version), dataset=dataset,
                     batch=str(batch), score=score, update_status=status, reason=reason,
                     comparison=comparison, delta_accuracy=same_accuracy-old_accuracy,
+                    optimizer_status=optimizer_outcome['status'], generation_status=admission.get('status','completed'),
+                    phase_failures=[{k:v for k,v in optimizer_outcome.items() if k not in ('candidate','optimization')}]
+                        if optimizer_outcome.get('error') else [],
+                    generation_errors=admission.get('stage_errors',[]),
                     generated=admission['generated'], admitted=len(admission['admitted']), rejected=len(admission['rejected']),
                     training=self.training_totals(meta), optimizer_calls=optimizer_calls, applied=applied, unchanged=unchanged)
                 save(path, checkpoint)
@@ -514,6 +672,8 @@ class Experiment:
                         except asyncio.CancelledError:
                             await delivery
                             raise
+                        except Exception as exc:
+                            print(f'[telemetry] delivery pending: {exc}; training continues',flush=True)
                 print(f'{key} iteration {iteration}/{self.cfg["max_iterations"]}: {status}, train={score["accuracy"]}, size={len(dataset["tasks"])}',flush=True)
             self.state['arms'][key] = {'status':'trained','final_checkpoint':str(path)}
             self.commit()
@@ -524,6 +684,19 @@ class Experiment:
         finally:
             session_id.reset(token)
 
+    async def train_until_complete(self,split,replicate,arm):
+        while True:
+            try:
+                return await self.train(split,replicate,arm)
+            except Exception as exc:
+                if not self.resilient:
+                    raise
+                await self.recovery_wait(exc,{'split_seed':split['seed'],'replicate_id':replicate,
+                    'arm':arm,'phase':'arm_recovery'},self.root/f"split-{split['seed']}"/f'replicate-{replicate}'/arm)
+                key = f"{split['seed']}:{replicate}:{arm}"
+                self.state['arms'][key]['status'] = 'waiting_retry'
+                self.commit()
+
     async def run(self, service_url=None):
         if fingerprint(self.data_dir) != resume_fingerprint(self.root, self.manifest):
             raise ValueError('Code, runtime, locks or data changed since experiment creation')
@@ -531,12 +704,16 @@ class Experiment:
         settings_path = self.root/'execution-settings.json'
         settings = read(settings_path) if settings_path.exists() else []
         settings.append({'started_at':time.time(), 'workers':self.workers,
+                         'failure_policy':self.cfg.get('failure_policy','continue'),
+                         'recovery_wait_seconds':self.cfg.get('recovery_wait_seconds',30.0),
                          'rate_limit_max_attempts':self.cfg.get('rate_limit_max_attempts',10),
                          'rate_limit_wait_seconds':self.cfg.get('rate_limit_wait_seconds',30.0),
                          'rate_limit_max_wait_seconds':self.cfg.get('rate_limit_max_wait_seconds',300.0)})
         save(settings_path,settings)
         print(f"Workers: static={self.workers['static']}, dynamic={self.workers['dynamic']}",flush=True)
         self.state['status'] = 'training'
+        self.state.pop('error',None)
+        self.state.pop('errors',None)
         self.commit()
         async with sql_service(self.data_dir, service_url, log_path=self.root/'sql-service.log') as self.url:
             errors = []
@@ -544,7 +721,7 @@ class Experiment:
                 for replicate in range(self.cfg['replicates']):
                     pending = [arm for arm in self.cfg['arms'] if self.state['arms'].get(
                         f"{split['seed']}:{replicate}:{arm}", {}).get('status') != 'trained']
-                    outcomes = await asyncio.gather(*(self.train(split,replicate,arm) for arm in pending),
+                    outcomes = await asyncio.gather(*(self.train_until_complete(split,replicate,arm) for arm in pending),
                                                     return_exceptions=True)
                     for outcome in outcomes:
                         if isinstance(outcome, BaseException):
@@ -643,7 +820,7 @@ def main():
     parser.add_argument('--output-dir',type=Path)
     parser.add_argument('--resume',type=Path)
     parser.add_argument('--upgrade-runner', action='store_true',
-                        help='Audit and accept changes limited to runner/progress/retry modules on resume')
+                        help='Audit runner, reporting and role completion/recovery changes on resume')
     parser.add_argument('--static-workers',type=int,help='Override static task workers (default: config or 4)')
     parser.add_argument('--dynamic-workers',type=int,help='Override dynamic task workers (default: config or 4)')
     parser.add_argument('--service-url')

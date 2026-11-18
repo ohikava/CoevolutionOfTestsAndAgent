@@ -103,6 +103,9 @@ def report(root):
                 for cp in cps:
                     score=cp['score']
                     row=dict(**meta,iteration=cp['iteration'],update_status=cp['update_status'],
+                        optimizer_status=cp.get('optimizer_status',cp['update_status']),
+                        generation_status=cp.get('generation_status','not_recorded'),
+                        phase_failure_count=len(cp.get('phase_failures',[]))+len(cp.get('generation_errors',[])),
                         agent_hash=version_hash(cp['version']),
                         dataset_hash=cp['dataset']['sha256'],train_size=score['total'],
                         correct=score['correct'],current_accuracy=score['accuracy'],
@@ -146,6 +149,7 @@ def report(root):
                 holdout_expenses=[r for r in expenses if r.get('phase')=='checkpoint_holdout']
                 finals.append(dict(**meta,**stable,iterations=cfg['max_iterations'],optimizer_calls=final['optimizer_calls'],
                     applied=final['applied'],unchanged=final['unchanged'],stop_reason='fixed_horizon',
+                    degraded_rounds=sum(bool(cp.get('phase_failures') or cp.get('generation_errors')) for cp in cps),
                     train_size=final['score']['total'],train_original_accuracy=final['score']['original']['accuracy'],
                     train_synthetic_accuracy=final['score']['synthetic']['accuracy'],train_current_accuracy=final['score']['accuracy'],
                     final_holdout_correct=points[-1]['score']['correct'],final_holdout_total=points[-1]['score']['total'],
@@ -193,7 +197,8 @@ def report(root):
     manual_audit={'sample_size':len(audited),'reviewed':sum(r['manual_decision'] in ('approve','reject','ambiguous') for r in audited),
         'disagreements':sum(r['manual_decision'] in ('reject','ambiguous') for r in audited),
         'policy':'Deterministic 10% sample (at least one); manual decisions annotate the completed experiment and never alter frozen trajectories.'}
-    value={'status':'complete','finals':finals,'paired':pairs,'aggregate':aggregate,
+    value={'status':'complete','failure_policy':cfg.get('failure_policy','continue'),
+        'has_partial_stages':any(f['degraded_rounds'] for f in finals),'finals':finals,'paired':pairs,'aggregate':aggregate,
         'conditional_both_established_pairs':conditional,
         'pooled_final_comparison':paired(pooled_static,pooled_dynamic,pooled_db),
         'uncertainty_note':'Database-cluster intervals retain common databases across overlapping splits and repeats. Few clusters give weak uncertainty estimates; fixed split seeds do not make model calls deterministic.',

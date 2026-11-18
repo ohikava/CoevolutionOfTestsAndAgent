@@ -1,5 +1,5 @@
 // No filesystem paths or executable changes are accepted from the model.
-import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "typebox";
 
@@ -7,7 +7,16 @@ export default function (pi) {
   const dir = process.cwd();
   const context = JSON.parse(readFileSync(join(dir, "optimizer-context.json"), "utf8"));
   let candidate = structuredClone(context.version);
-  let calls = 0, turns = 0, finished = false;
+  let calls = 0, requests = 0, turns = 0, finished = false;
+  const editing = ["update_prompt", "upsert_skill", "delete_skill", "update_tool_description", "finish_optimization"];
+  const reserve = Math.min(3, context.max_tool_calls - 1);
+  const readTools = new Set(["read_case", "read_tool_result"]);
+  function activeTools() {
+    if (calls >= context.max_tool_calls - 1) return ["finish_optimization"];
+    if (calls >= context.max_tool_calls - reserve || turns >= context.max_turns - 2
+        || existsSync(join(dir, "optimizer-finalization.json"))) return editing;
+    return names;
+  }
   const names = ["read_case", "read_tool_result", "update_prompt", "upsert_skill", "delete_skill", "update_tool_description", "finish_optimization"];
   const text = (limit) => Type.String({ minLength: 1, maxLength: limit });
   const slug = Type.String({ pattern: "^[a-z][a-z0-9-]{0,63}$", maxLength: 64 });
@@ -32,18 +41,29 @@ export default function (pi) {
         const previous = structuredClone(candidate);
         try {
           if (finished) throw new Error("Optimization already finished");
-          if (++calls > context.max_tool_calls) throw new Error("Tool budget exhausted");
+          requests++;
+          if (readTools.has(name) && !activeTools().includes(name)) {
+            throw new Error("Exploration budget exhausted. Apply useful edits now, then call finish_optimization; do not read more cases.");
+          }
+          if (name !== "finish_optimization" && calls >= context.max_tool_calls - 1) {
+            throw new Error("The last tool call is reserved for finish_optimization.");
+          }
+          if (calls >= context.max_tool_calls) throw new Error("Tool budget exhausted");
           result = action(args);
           validateCandidate();
+          calls++;
           writeFileSync(join(dir, "candidate.json"), JSON.stringify(candidate, null, 2));
         } catch (error) {
           candidate = previous;
           result = { error: String(error.message ?? error) }; isError = true;
         }
-        if (!finished && calls >= context.max_tool_calls - 1) pi.setActiveTools(["finish_optimization"]);
+        if (!finished) pi.setActiveTools(activeTools());
+        result.budget = { accepted_calls: calls, requests, remaining: Math.max(0, context.max_tool_calls - calls),
+          exploration_remaining: Math.max(0, context.max_tool_calls - reserve - calls),
+          next_action: activeTools().includes("read_case") ? "Inspect evidence, apply edits, finish" : "Apply useful edits and call finish_optimization" };
         appendFileSync(join(dir, "optimizer-tools.jsonl"), JSON.stringify({ tool: name, arguments: args, result, isError }) + "\n");
         return { content: [{ type: "text", text: JSON.stringify(result) }], details: result, isError,
-          terminate: finished || calls >= context.max_tool_calls };
+          terminate: finished };
       },
     });
   }
@@ -99,6 +119,7 @@ export default function (pi) {
     writeFileSync(join(dir, "optimizer-tools-ready.json"), JSON.stringify({ tools: pi.getActiveTools() }));
   });
   pi.on("turn_start", () => {
-    if (++turns >= context.max_turns - 1) pi.setActiveTools(["finish_optimization"]);
+    turns++;
+    pi.setActiveTools(activeTools());
   });
 }

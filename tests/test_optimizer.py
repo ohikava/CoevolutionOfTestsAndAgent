@@ -117,6 +117,39 @@ console.log(JSON.stringify({first,second,third,unknown,negative,wrongEvent}));
             for k in ('unknown','negative','wrongEvent'):
                 self.assertTrue(result[k]['isError'])
 
+    async def test_read_burst_preserves_budget_for_edits_and_finalization(self):
+        context=self.context()
+        context['max_tool_calls']=6
+        script=r'''
+const {default:extension}=await import(process.argv[1]);
+const tools=new Map(); let active=[];
+extension({registerTool:t=>tools.set(t.name,t),setActiveTools:n=>active=n,getActiveTools:()=>active,
+  on:(event,handler)=>{if(event==='session_start')handler();}});
+const call=(name,args)=>tools.get(name).execute('id',args);
+const reads=await Promise.all(Array.from({length:8},()=>call('read_case',{instance_id:'local001'})));
+const edit=await call('update_prompt',{content:'General improvement from the evidence'});
+const skill=await call('upsert_skill',{name:'budget',content:'Reserve a submission call'});
+const invalid=await call('finish_optimization',{diagnosis:'d',expected_effect:'e',evidence_ids:['holdout']});
+const finish=await call('finish_optimization',{diagnosis:'d',expected_effect:'e',evidence_ids:['local001']});
+console.log(JSON.stringify({reads,edit,skill,invalid,finish}));
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp)
+            (directory/'optimizer-context.json').write_text(json.dumps(context))
+            process=subprocess.run([str(ROOT/'node_modules/node/bin/node'),'--input-type=module','-e',script,
+                str(ROOT/'.pi/optimizer-tools.mjs')],cwd=directory,capture_output=True,text=True)
+            self.assertEqual(process.returncode,0,process.stderr)
+            result=json.loads(process.stdout)
+            self.assertEqual(sum(not r['isError'] for r in result['reads']),3)
+            self.assertTrue(all(not r['terminate'] for r in result['reads']))
+            self.assertFalse(result['edit']['isError'])
+            self.assertFalse(result['skill']['isError'])
+            self.assertTrue(result['invalid']['isError'])
+            self.assertFalse(result['finish']['isError'])
+            self.assertTrue(result['finish']['terminate'])
+            self.assertEqual(result['finish']['details']['budget']['accepted_calls'],6)
+            self.assertTrue((directory/'optimization.json').exists())
+
     async def test_pipeline_dry_run_and_candidate_replay(self):
         from sql_evolution.agent import task_message
         import hashlib

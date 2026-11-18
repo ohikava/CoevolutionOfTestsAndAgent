@@ -122,6 +122,13 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
     manifest = {"role": role, "runtime": runtime, "packages": version,
                 "system_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                 "created_at": datetime.now(timezone.utc).isoformat()}
+    if optimizer_context is not None:
+        manifest["optimizer_completion_policy"] = {"max_reminders": 2,
+            "max_extra_turns": 2, "reserved_tool_calls": min(3, optimizer_context["max_tool_calls"] - 1),
+            "tool_budget": "accepted_actions; denied requests remain in traces"}
+    if generator_context is not None:
+        manifest["generator_completion_policy"] = {"max_reminders":2,"max_extra_turns":2,
+            "reserved_finish_calls":1,"partial_set_allowed":bool(generator_context.get("allow_partial"))}
     if optimizer_context is not None or generator_context is not None:
         manifest["extension_sha256"] = hashlib.sha256(extension.read_bytes()).hexdigest()
     if role == "agent":
@@ -196,7 +203,9 @@ async def run_role(role: str, message: str | None = None, *,
                                 "system_sha256": manifest["system_sha256"],
                                 "agent_version_sha256": manifest.get("agent_version_sha256"),
                                 "status": result["status"], "usage": result.get("usage", {}),
-                                "turns": result.get("turns"), "tool_calls": result.get("tool_calls")})
+                                "turns": result.get("turns"), "tool_calls": result.get("tool_calls"),
+                                "completion_reminders": result.get("completion_reminders", 0),
+                                "optimizer_completion_policy": manifest.get("optimizer_completion_policy")})
     except BaseException as exc:
         result.update(status="error", error=str(exc) or type(exc).__name__)
         raise
@@ -208,6 +217,10 @@ async def run_role(role: str, message: str | None = None, *,
 
 
 def _recover_usage(run_dir: Path, result: dict) -> None:
+    for name in ("optimizer-finalization.json", "generator-finalization.json"):
+        finalization = run_dir/name
+        if finalization.exists():
+            result["completion_reminders"] = json.loads(finalization.read_text()).get("reminder", 0)
     events_path = run_dir / "events.jsonl"
     if not events_path.exists():
         return
@@ -288,30 +301,58 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                 await send({"id": "prompt", "type": "prompt", "message": message})
                 turns = 0
                 tool_calls = 0
+                reminders = 0
+                optimizer = (run_dir / "optimizer-context.json").exists()
+                generator = (run_dir / "generator-context.json").exists()
+                completion_name = "finish_optimization" if optimizer else "finish_generation"
+                completion_file = run_dir / ("optimization.json" if optimizer else "generation.json")
                 while True:
-                    event = await read()
-                    if event.get("type") == "turn_start":
-                        turns += 1
-                        if turns > max_turns:
-                            raise RuntimeError(f"Turn budget exhausted ({max_turns})")
-                    if event.get("type") == "tool_execution_end":
-                        tool_calls += 1
-                    if event.get("type") == "agent_settled":
-                        if event.get("aborted"):
-                            raise RuntimeError("Pi run aborted")
+                    while True:
+                        event = await read()
+                        if event.get("type") == "turn_start":
+                            turns += 1
+                            limit = max_turns + (2 if (optimizer or generator) and reminders else 0)
+                            if turns > limit:
+                                raise RuntimeError(f"Turn budget exhausted ({limit})")
+                        if event.get("type") == "tool_execution_end":
+                            tool_calls += 1
+                        if event.get("type") == "agent_settled":
+                            if event.get("aborted"):
+                                raise RuntimeError("Pi run aborted")
+                            break
+                    await send({"id": "messages", "type": "get_messages"})
+                    while True:
+                        event = await read()
+                        if event.get("type") == "response" and event.get("id") == "messages":
+                            messages = event["data"]["messages"]
+                            break
+                    assistant = [m for m in messages if m.get("role") == "assistant"]
+                    if not assistant:
+                        raise RuntimeError("Pi completed without an assistant message")
+                    last = assistant[-1]
+                    if last.get("stopReason") in ("error", "aborted"):
+                        raise RuntimeError(last.get("errorMessage") or last["stopReason"])
+                    if not (optimizer or generator) or completion_file.exists():
                         break
-                await send({"id": "messages", "type": "get_messages"})
-                while True:
-                    event = await read()
-                    if event.get("type") == "response" and event.get("id") == "messages":
-                        messages = event["data"]["messages"]
-                        break
-                assistant = [m for m in messages if m.get("role") == "assistant"]
-                if not assistant:
-                    raise RuntimeError("Pi completed without an assistant message")
-                last = assistant[-1]
-                if last.get("stopReason") in ("error", "aborted"):
-                    raise RuntimeError(last.get("errorMessage") or last["stopReason"])
+                    if reminders >= 2 or turns >= max_turns + 2:
+                        raise RuntimeError(f"{'Optimizer' if optimizer else 'Generator'} finished without {completion_name} after 2 completion reminders")
+                    reminders += 1
+                    from sql_evolution.datasets import save
+                    save(run_dir / ("optimizer-finalization.json" if optimizer else "generator-finalization.json"), {"reminder": reminders,
+                        "max_reminders": 2, "max_extra_turns": 2})
+                    print(f"[completion] {'optimizer' if optimizer else 'generator'}: {completion_name} missing; "
+                          f"continuing the same session ({reminders}/2)", flush=True)
+                    reminder = (
+                        "Your optimizer task is not complete. Existing candidate edits are preserved. "
+                        "Do not read more cases or restart analysis. Apply useful general prompt/skill/tool-description "
+                        "edits if you have not saved them and budget remains, then call finish_optimization with "
+                        "your diagnosis, evidence IDs from scored train failures, and expected effect. "
+                        "Prose alone does not finish the task. If no useful edit is justified, finish explicitly "
+                        "with the unchanged candidate and explain why. Call the tool now." if optimizer else
+                        "Your generation task is not complete. Saved candidates are preserved. Do not explore more. "
+                        "Call finish_generation now with the partial set already saved; the experiment allows fewer "
+                        "than the requested count, including zero. Do not claim pending candidates passed semantic review.")
+                    await send({"id": f"finalize-{reminders}", "type": "prompt", "message":reminder})
                 answer = "\n".join(b["text"] for b in last["content"] if b["type"] == "text")
                 submission = run_dir / "submission.json"
                 if (run_dir / "sql-context.json").exists():
@@ -335,7 +376,7 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                 (run_dir / "answer.txt").write_text(answer)
                 # Usage is cumulative across every assistant turn, including tool calls.
                 return {"status": "completed", "answer": answer, "usage": sum_usage(assistant),
-                        "turns": turns, "tool_calls": tool_calls}
+                        "turns": turns, "tool_calls": tool_calls, "completion_reminders": reminders}
         finally:
             if process.returncode is None:
                 process.terminate()

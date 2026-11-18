@@ -129,6 +129,36 @@ console.log(JSON.stringify({early,unknown,write,equal,parent,ok,duplicate,done,l
         self.assertTrue(result['done']['terminate'])
         validate_candidates(json.loads((self.root / 'candidates.json').read_text()), context, DatabaseService(self.data))
 
+    async def test_generation_deadline_reserves_finish_and_preserves_partial_artifact(self):
+        context={**self.context,'allow_partial':True,'max_tool_calls':4,'max_turns':3}
+        (self.root/'generator-context.json').write_text(json.dumps(context))
+        script=r'''
+const {default:extension}=await import(process.argv[1]);
+const tools=new Map(),handlers=new Map();let active=[];
+extension({registerTool:t=>tools.set(t.name,t),setActiveTools:n=>active=n,
+  getActiveTools:()=>active,on:(e,f)=>handlers.set(e,f)});
+handlers.get('session_start')();
+handlers.get('turn_start')();handlers.get('turn_start')();
+const before=[...active];
+const denied=await tools.get('read_case').execute('id',{instance_id:'local001'});
+const after=[...active];
+const finish=await tools.get('finish_generation').execute('id',{});
+console.log(JSON.stringify({before,denied,after,finish}));
+'''
+        process=await asyncio.create_subprocess_exec(str(ROOT/'node_modules/node/bin/node'),
+            '--input-type=module','-e',script,str(ROOT/'.pi/generator-tools.mjs'),cwd=self.root,
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        stdout,stderr=await process.communicate()
+        self.assertEqual(process.returncode,0,stderr.decode())
+        result=json.loads(stdout)
+        self.assertEqual(result['before'],['finish_generation'])
+        self.assertEqual(result['after'],['finish_generation'])
+        self.assertTrue(result['denied']['isError'])
+        self.assertFalse(result['denied']['terminate'])
+        self.assertFalse(result['finish']['isError'])
+        self.assertTrue(result['finish']['terminate'])
+        self.assertEqual(json.loads((self.root/'candidates.json').read_text()),[])
+
     async def test_exploration_quota_requires_saving_before_more_probes(self):
         (self.root / 'generator-context.json').write_text(json.dumps(self.context))
         (self.root / 'input-case.json').write_text(json.dumps(self.case))

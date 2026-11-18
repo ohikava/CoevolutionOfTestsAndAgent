@@ -32,3 +32,55 @@ def transient_error(error):
             'overloaded', 'temporary failure in name resolution',
         )
     ))
+
+
+def rate_limited(error):
+    code = getattr(error, 'status_code', None) or getattr(error, 'code', None)
+    response = getattr(error, 'response', None)
+    code = code or getattr(response, 'status_code', None)
+    message = str(error).lower()
+    return str(code) == '429' or bool(re.search(r'\b429\b', message)) or any(
+        text in message for text in ('too many requests', 'rate limit', 'rate_limit'))
+
+
+def retry_after_seconds(error):
+    """Accept Retry-After seconds or HTTP date; Pi may serialize the header in text."""
+    from datetime import datetime, timezone
+    from email.utils import parsedate_to_datetime
+    import math
+    response = getattr(error, 'response', None)
+    headers = getattr(error, 'headers', None) or getattr(response, 'headers', None) or {}
+    value = next((v for k, v in headers.items() if k.lower() == 'retry-after'), None)
+    if value is None:
+        match = re.search(r'retry[-_ ]after[\s\"\']*[:=][\s\"\']*(\d+(?:\.\d+)?)', str(error), re.I)
+        value = match.group(1) if match else None
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (ValueError, TypeError):
+        try:
+            date = parsedate_to_datetime(str(value))
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            seconds = (date - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return max(0, seconds) if math.isfinite(seconds) else None
+
+
+class RateLimitGate:
+    """Shared cooldown for both arms, checked before every new model attempt."""
+    def __init__(self, *, clock=None, sleep=None):
+        import asyncio
+        import time
+        self.clock = clock or time.monotonic
+        self.sleep = sleep or asyncio.sleep
+        self.not_before = 0
+
+    def defer(self, seconds):
+        self.not_before = max(self.not_before, self.clock() + seconds)
+
+    async def wait(self):
+        while (remaining := self.not_before - self.clock()) > 0:
+            await self.sleep(remaining)

@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tempfile
 import tomllib
 from uuid import uuid4
 from urllib.request import urlopen
@@ -35,7 +36,8 @@ DEFAULTS = dict(arms=['static', 'dynamic'], split_seeds=[42], replicates=3,
     target_operator='>=', min_stable_checkpoints=3, generated_per_iteration=3,
     update_policy='always_valid', max_tool_calls=20, max_turns=12,
     generation_max_tool_calls=40, generation_max_turns=20, reviewer_attempts=2,
-    generation_attempts=1, network_max_attempts=3, network_retry_delay_seconds=2.0, logging_mode='metadata', semantic_validation_policy='independent_sql')
+    generation_attempts=1, static_workers=4, dynamic_workers=4,
+    rate_limit_max_attempts=10, rate_limit_wait_seconds=30.0, rate_limit_max_wait_seconds=300.0, network_max_attempts=3, network_retry_delay_seconds=2.0, logging_mode='metadata', semantic_validation_policy='independent_sql')
 
 
 def configuration(path):
@@ -57,6 +59,17 @@ def configuration(path):
     delay = cfg['network_retry_delay_seconds']
     if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
         raise ValueError('network_retry_delay_seconds must be between 0 and 60')
+    for key in ('static_workers', 'dynamic_workers'):
+        if type(cfg[key]) is not int or not 1 <= cfg[key] <= 64:
+            raise ValueError(f'{key} must be between 1 and 64')
+    if type(cfg['rate_limit_max_attempts']) is not int or not 1 <= cfg['rate_limit_max_attempts'] <= 100:
+        raise ValueError('rate_limit_max_attempts must be between 1 and 100')
+    for key in ('rate_limit_wait_seconds', 'rate_limit_max_wait_seconds'):
+        value = cfg[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f'{key} must be positive and finite')
+    if cfg['rate_limit_max_wait_seconds'] < cfg['rate_limit_wait_seconds']:
+        raise ValueError('rate_limit_max_wait_seconds must be >= rate_limit_wait_seconds')
     cp = cfg['checkpoint_iterations']
     if not cp or any(type(i) is not int for i in cp) or sorted(set(cp)) != cp or cp[0] != 0 or cp[-1] != cfg['max_iterations']:
         raise ValueError('Checkpoint schedule must increase from zero to horizon')
@@ -115,9 +128,11 @@ def upgrade_runner(directory):
     path = directory/'runner-upgrades.json'
     history = read(path) if path.exists() else []
     history.append({'created_at': time.time(), 'original_files_sha256':digest(manifest['files']),
-        'reason':'Explicit --upgrade-runner: progress logging and bounded transient retries',
+        'reason':'Explicit --upgrade-runner: progress, parallel task workers and shared rate-limit cooldown',
         'changes':{p:{'before':expected.get(p),'after':current.get(p)} for p in sorted(changed)},
-        'retry_defaults':{'network_max_attempts':3,'network_retry_delay_seconds':2.0}})
+        'retry_defaults':{'network_max_attempts':3,'network_retry_delay_seconds':2.0,
+                          'rate_limit_max_attempts':10,'rate_limit_wait_seconds':30.0,'rate_limit_max_wait_seconds':300.0},
+        'worker_defaults':{'static':4,'dynamic':4}})
     save(path, history)
     print('Runner upgrade recorded; original manifest and completed evaluations retained.', flush=True)
 
@@ -152,7 +167,7 @@ def prepare(directory, cfg, data_dir):
 
 
 @asynccontextmanager
-async def sql_service(data_dir, existing=None):
+async def sql_service(data_dir, existing=None, *, log_path=None):
     if existing:
         with urlopen(existing+'/health', timeout=5) as response:
             health = json.load(response)
@@ -162,10 +177,12 @@ async def sql_service(data_dir, existing=None):
             raise ValueError('SQL service data identity mismatch')
         yield existing
         return
-    process = await asyncio.create_subprocess_exec(sys.executable, '-u', '-m', 'sql_evolution.sql_server',
-        '--data-dir', str(data_dir), '--port', '0', stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE)
+    # A never-drained stderr pipe can fill and block the SQL server in long runs.
+    log = Path(log_path).open('ab') if log_path else tempfile.TemporaryFile()
+    process = None
     try:
+        process = await asyncio.create_subprocess_exec(sys.executable, '-u', '-m', 'sql_evolution.sql_server',
+            '--data-dir', str(data_dir), '--port', '0', stdout=asyncio.subprocess.PIPE, stderr=log)
         line = (await asyncio.wait_for(process.stdout.readline(), 15)).decode()
         import re
         match = re.search(r'http://127.0.0.1:\d+', line)
@@ -177,17 +194,18 @@ async def sql_service(data_dir, existing=None):
                 raise RuntimeError('SQL service is not read-only')
         yield url
     finally:
-        if process.returncode is None:
+        if process is not None and process.returncode is None:
             process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), 5)
             except TimeoutError:
                 process.kill()
                 await process.wait()
+        log.close()
 
 
 class Experiment:
-    def __init__(self, directory, *, role_runner=run_role, langfuse=False):
+    def __init__(self, directory, *, role_runner=run_role, langfuse=False, static_workers=None, dynamic_workers=None):
         self.root = Path(directory).resolve()
         self.cfg = read(self.root/'config.json')
         self.manifest = read(self.root/'manifest.json')
@@ -195,6 +213,13 @@ class Experiment:
         self.role_runner = role_runner
         self.langfuse = langfuse
         self.state = read(self.root/'state.json')
+        from sql_evolution.retries import RateLimitGate
+        self.rate_limit_gate = RateLimitGate()
+        self.telemetry_lock = asyncio.Lock()
+        self.workers = {arm: override if override is not None else self.cfg.get(f'{arm}_workers', 4)
+                        for arm, override in [('static',static_workers),('dynamic',dynamic_workers)]}
+        if any(type(n) is not int or not 1 <= n <= 64 for n in self.workers.values()):
+            raise ValueError('Worker counts must be between 1 and 64')
         self.base = read(self.root/'initial-version.json')
         if digest(self.cfg) != self.manifest['config_sha256'] or version_hash(self.base) != self.manifest['initial_agent_sha256']:
             raise ValueError('Configuration or initial version integrity mismatch')
@@ -206,22 +231,39 @@ class Experiment:
         save(self.root/'state.json', self.state)
 
     async def execute(self, role, message, directory, *, metadata, **kwargs):
-        from sql_evolution.retries import transient_error
+        from sql_evolution.retries import transient_error, rate_limited, retry_after_seconds
         maximum = self.cfg.get('network_max_attempts', 3)
         delay = self.cfg.get('network_retry_delay_seconds', 2.0)
-        for network_attempt in range(1, maximum + 1):
+        rate_maximum = self.cfg.get('rate_limit_max_attempts', 10)
+        rate_base = self.cfg.get('rate_limit_wait_seconds', 30.0)
+        rate_cap = self.cfg.get('rate_limit_max_wait_seconds', 300.0)
+        network_attempt = 1
+        rate_attempt = 1
+        while True:
+            await self.rate_limit_gate.wait()
             try:
                 return await self._execute_attempt(role, message, directory,
                     metadata={**metadata, 'network_attempt':network_attempt,
-                              'network_max_attempts':maximum}, **kwargs)
+                              'network_max_attempts':maximum, 'rate_limit_attempt':rate_attempt,
+                              'rate_limit_max_attempts':rate_maximum}, **kwargs)
             except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
-                if not transient_error(exc) or network_attempt == maximum:
+                who = f"{metadata.get('arm', role)} {metadata.get('task_id') or metadata.get('phase', role)}"
+                if rate_limited(exc):
+                    retry_after = retry_after_seconds(exc)
+                    pause = max(retry_after or 0, min(rate_cap, rate_base * 2 ** (rate_attempt - 1)))
+                    self.rate_limit_gate.defer(pause)
+                    print(f"[rate-limit] HTTP 429 / Too Many Requests: {who}; "
+                          f"all workers pause for {pause:g}s; attempt {rate_attempt}/{rate_maximum}", flush=True)
+                    if rate_attempt >= rate_maximum:
+                        raise
+                    rate_attempt += 1
+                    continue
+                if not transient_error(exc) or network_attempt >= maximum:
                     raise
                 pause = min(60, delay * 2 ** (network_attempt - 1))
-                print(f"[retry] {metadata.get('arm', role)} "
-                      f"{metadata.get('task_id') or metadata.get('phase', role)}: "
-                      f"{type(exc).__name__}: {exc}; "
+                print(f"[retry] {who}: {type(exc).__name__}: {exc}; "
                       f"retry {network_attempt + 1}/{maximum} in {pause:g}s", flush=True)
+                network_attempt += 1
                 await asyncio.sleep(pause)
 
     async def _execute_attempt(self, role, message, directory, *, metadata, **kwargs):
@@ -298,7 +340,8 @@ class Experiment:
             agent_version=version, data_dir=self.data_dir, service_url=self.url, execute=self.execute,
             metadata={**meta,'dataset_version':dataset['sha256']}, provenance=dataset['provenance'],
             max_tool_calls=self.cfg['max_tool_calls'], max_turns=self.cfg['max_turns'],
-            langfuse=self.langfuse, cached=cached, environment_hash=digest(self.manifest['files']))
+            langfuse=self.langfuse, cached=cached, environment_hash=digest(self.manifest['files']),
+            workers=self.workers[meta['arm']])
 
     def training_totals(self, meta):
         return totals([r for r in collect(self.root) if all(r.get(k)==meta[k] for k in ('split_seed','replicate_id','arm'))
@@ -463,7 +506,14 @@ class Experiment:
                 enqueue_event(self.root, f'{key}:{iteration}', 'iteration-summary', {**meta,'iteration':iteration,'agent_version':version_hash(version),'dataset_version':dataset['sha256']}, event)
                 from sql_evolution.tracing import shared_client, deliver_outbox
                 if shared_client.get() is not None:
-                    deliver_outbox(self.root, shared_client.get(), include_experiments=False)
+                    async with self.telemetry_lock:
+                        delivery = asyncio.create_task(asyncio.to_thread(deliver_outbox,
+                            self.root, shared_client.get(), include_experiments=False))
+                        try:
+                            await asyncio.shield(delivery)
+                        except asyncio.CancelledError:
+                            await delivery
+                            raise
                 print(f'{key} iteration {iteration}/{self.cfg["max_iterations"]}: {status}, train={score["accuracy"]}, size={len(dataset["tasks"])}',flush=True)
             self.state['arms'][key] = {'status':'trained','final_checkpoint':str(path)}
             self.commit()
@@ -478,20 +528,29 @@ class Experiment:
         if fingerprint(self.data_dir) != resume_fingerprint(self.root, self.manifest):
             raise ValueError('Code, runtime, locks or data changed since experiment creation')
         splits = read(self.root/'split.json')
+        settings_path = self.root/'execution-settings.json'
+        settings = read(settings_path) if settings_path.exists() else []
+        settings.append({'started_at':time.time(), 'workers':self.workers,
+                         'rate_limit_max_attempts':self.cfg.get('rate_limit_max_attempts',10),
+                         'rate_limit_wait_seconds':self.cfg.get('rate_limit_wait_seconds',30.0),
+                         'rate_limit_max_wait_seconds':self.cfg.get('rate_limit_max_wait_seconds',300.0)})
+        save(settings_path,settings)
+        print(f"Workers: static={self.workers['static']}, dynamic={self.workers['dynamic']}",flush=True)
         self.state['status'] = 'training'
         self.commit()
-        async with sql_service(self.data_dir, service_url) as self.url:
+        async with sql_service(self.data_dir, service_url, log_path=self.root/'sql-service.log') as self.url:
             errors = []
             for split in splits:
                 for replicate in range(self.cfg['replicates']):
-                    for arm in self.cfg['arms']:
-                        key=f"{split['seed']}:{replicate}:{arm}"
-                        if self.state['arms'].get(key,{}).get('status') == 'trained':
-                            continue
-                        try:
-                            await self.train(split,replicate,arm)
-                        except (ValueError,RuntimeError,OSError,TimeoutError,sqlite3.Error) as exc:
-                            errors.append(str(exc))
+                    pending = [arm for arm in self.cfg['arms'] if self.state['arms'].get(
+                        f"{split['seed']}:{replicate}:{arm}", {}).get('status') != 'trained']
+                    outcomes = await asyncio.gather(*(self.train(split,replicate,arm) for arm in pending),
+                                                    return_exceptions=True)
+                    for outcome in outcomes:
+                        if isinstance(outcome, BaseException):
+                            if not isinstance(outcome, Exception):
+                                raise outcome
+                            errors.append(str(outcome))
             if errors:
                 self.state.update(status='interrupted', errors=errors)
                 self.commit()
@@ -502,7 +561,7 @@ class Experiment:
             for split in splits:
                 holdout = snapshot(split['holdout'])
                 for replicate in range(self.cfg['replicates']):
-                    for arm in self.cfg['arms']:
+                    async def evaluate_arm(arm):
                         root=self.root/f"split-{split['seed']}"/f'replicate-{replicate}'/arm
                         for iteration in self.cfg['checkpoint_iterations']:
                             target=root/'holdout'/f'{iteration}.json'
@@ -515,6 +574,11 @@ class Experiment:
                             cost=totals([r for r in collect(self.root) if all(r.get(k)==v for k,v in meta.items())])
                             save(target,dict(**meta,agent_hash=version_hash(cp['version']),score=score,records=records,
                                 training=cp['training'],holdout_cost=cost))
+                    outcomes = await asyncio.gather(*(evaluate_arm(arm) for arm in self.cfg['arms']),
+                                                    return_exceptions=True)
+                    for outcome in outcomes:
+                        if isinstance(outcome, BaseException):
+                            raise outcome
             from sql_evolution.reporting import report
             result=report(self.root)
             from sql_evolution.tracing import enqueue_event
@@ -560,7 +624,8 @@ async def launch(args):
         token=shared_client.set(client)
         content=logging_content.set(read(directory/'config.json')['logging_mode']=='content')
         try:
-            print(json.dumps(await Experiment(directory,langfuse=args.langfuse).run(args.service_url),indent=2))
+            print(json.dumps(await Experiment(directory,langfuse=args.langfuse,
+                static_workers=args.static_workers,dynamic_workers=args.dynamic_workers).run(args.service_url),indent=2))
         except BaseException as exc:
             state=read(directory/'state.json')
             state.update(status='interrupted', error=str(exc) or type(exc).__name__)
@@ -579,6 +644,8 @@ def main():
     parser.add_argument('--resume',type=Path)
     parser.add_argument('--upgrade-runner', action='store_true',
                         help='Audit and accept changes limited to runner/progress/retry modules on resume')
+    parser.add_argument('--static-workers',type=int,help='Override static task workers (default: config or 4)')
+    parser.add_argument('--dynamic-workers',type=int,help='Override dynamic task workers (default: config or 4)')
     parser.add_argument('--service-url')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--langfuse',action='store_true')

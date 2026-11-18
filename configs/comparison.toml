@@ -22,3 +22,11 @@ logging_mode = "content"
 
 network_max_attempts = 3
 network_retry_delay_seconds = 2.0
+
+# Independent question workers per training arm. Both arms run concurrently.
+static_workers = 4
+dynamic_workers = 4
+# Shared cooldown after HTTP 429; Retry-After can extend this delay.
+rate_limit_max_attempts = 10
+rate_limit_wait_seconds = 30.0
+rate_limit_max_wait_seconds = 300.0

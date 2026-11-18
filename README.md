@@ -510,3 +510,75 @@ uv run --locked python -m sql_evolution.progress runs/comparison-EXPERIMENT_ID -
 
 The watcher prints after five additional saved evaluations or a batch transition;
 use `--every N` to change the interval, or omit `--watch` for a single snapshot.
+
+Transient provider/network failures (connection timeouts, resets and
+HTTP 408/500/502/503/504) get up to `network_max_attempts=3` attempts per call,
+with exponential delays starting at `network_retry_delay_seconds=2.0` (2s, 4s).
+Each retry has a separate execution ID and retains partial/unknown costs in the
+ledger. Authentication/payment errors, invalid configuration, SQL failures and
+solver budget exhaustion are not retried. Exhausted retries interrupt that arm;
+other arms retain their results, and holdout stays behind the training barrier.
+
+To continue an existing experiment, stop its old process with Ctrl+C, wait for it
+to exit, then use `--resume` rather than starting another `--config` run. Valid
+per-question evaluations, completed role executions and checkpoints are reused;
+an interrupted question without a saved answer starts a new attempt.
+
+For experiments created before the progress/retry update, accept this runner-only
+upgrade once:
+
+```bash
+uv run --locked --env-file .env python -m sql_evolution.experiment \
+  --resume runs/comparison-EXPERIMENT_ID --upgrade-runner --langfuse
+```
+
+`--upgrade-runner` only permits changes to experiment/batch/progress/retry Python
+modules. It records exact old/new hashes and the retry defaults in
+`runner-upgrades.json`, preserving the original manifest, config, dataset and
+cache identities. Changes to model instructions, role runtime, SQL tools,
+evaluators, dependencies or data still block resume. Later restarts with the same
+code need only `--resume ... --langfuse`.
+
+Parallel questions are configured independently for the two arms:
+
+```toml
+static_workers = 4
+dynamic_workers = 4
+rate_limit_max_attempts = 10
+rate_limit_wait_seconds = 30.0
+rate_limit_max_wait_seconds = 300.0
+```
+
+Static and dynamic train concurrently (up to eight question executions by default).
+Each arm retains sequential optimization rounds; holdout still starts only after
+all planned training trajectories finish. After that barrier the two arms also
+run their holdout batches concurrently. SQLite evaluation runs outside the event
+loop, while task results and ledger updates are persisted through the event loop.
+The owned SQL subprocess writes diagnostics to `sql-service.log` rather than an
+undrained pipe. Telemetry delivery is serialized in a background thread, so it
+does not stop other workers from consuming their model/SQL responses.
+
+HTTP 429 / Too Many Requests has a separate attempt budget. The runner logs
+`[rate-limit]` and pauses **new attempts in both arms** using a shared cooldown.
+Already running requests can finish. The fallback delay grows 30s, 60s, 120s,
+240s, then up to 300s; a longer provider `Retry-After` is respected when available
+as a header or serialized numeric field in Pi's error. After ten rate-limited
+attempts that question interrupts its arm; completed sibling answers remain saved.
+Rate-limit retries do not consume the ordinary network-error retry budget.
+
+Override worker counts on the command line, including when resuming a frozen
+configuration (the effective settings are appended to `execution-settings.json`):
+
+```bash
+uv run --locked --env-file .env python -m sql_evolution.experiment \
+  --resume runs/comparison-EXPERIMENT_ID --upgrade-runner --langfuse \
+  --static-workers 4 --dynamic-workers 4
+```
+
+The source update requires `--upgrade-runner` once for older experiments. Changing
+worker counts alone does not invalidate saved evaluations or change their order in
+batch reports. The runner saves successful siblings before surfacing a worker
+failure and resumes only the missing questions. Progress tables continue to print
+after every five newly completed questions, regardless of completion order.
+Under parallel execution, ledger `wall_seconds` remains the sum of individual
+execution durations; it is not the elapsed duration of the concurrent experiment.

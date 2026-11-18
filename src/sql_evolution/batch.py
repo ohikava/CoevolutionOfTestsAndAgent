@@ -1,4 +1,5 @@
 """Resumable mixed-source batch evaluation; references never enter solver inputs."""
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -25,7 +26,9 @@ def summary(records, provenance):
 
 async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_dir,
                     service_url, execute, metadata=None, provenance=None,
-                    max_tool_calls=20, max_turns=12, langfuse=False, cached=None, environment_hash=None):
+                    max_tool_calls=20, max_turns=12, langfuse=False, cached=None, environment_hash=None, workers=4):
+    if type(workers) is not int or not 1 <= workers <= 64:
+        raise ValueError("workers must be an integer between 1 and 64")
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     tasks = [solver_task(t) for t in tasks]
@@ -60,11 +63,12 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
     metadata = metadata or {}
     label = (f"split={metadata.get('split_seed', '?')} repeat={metadata.get('replicate_id', '?')} "
              f"iteration={metadata.get('iteration', '?')} phase={metadata.get('phase', output_dir.name)}")
-    log_progress(output_dir, label=label + ' — начало')
+    log_progress(output_dir, label=label + f' — начало, workers={workers}')
     processed = 0
     last_logged = -1
-    records = []
-    for task in tasks:
+    by_index = {}
+
+    async def process(task):
         i = task['instance_id']
         key=digest([version_hash(agent_version),task,reference_store.get(i),environment_hash,
                     max_tool_calls,max_turns,manifest['dataset_sha256']])
@@ -73,8 +77,7 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
         if record_path.exists():
             record = read(record_path)
             if record.get('score') in (0, 1):
-                records.append(record)
-                continue
+                return record, False
         if cached and i in cached:
             if not environment_hash or not (cached[i]/'cache-key.json').exists() or read(cached[i]/'cache-key.json') != key:
                 raise ValueError('Cached evaluation identity mismatch')
@@ -85,8 +88,7 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
             submission = directory/'submission.sql'
             if submission.exists():
                 (output_dir/'submissions'/f'{i}.sql').write_text(submission.read_text())
-            records.append(read(directory/'evaluation.json'))
-            continue
+            return read(directory/'evaluation.json'), False
         directory.mkdir(exist_ok=True)
         save(directory/'cache-key.json',key)
         message = agent.task_message(task, data_dir) + f'\n\nBudget: {max_tool_calls} tool calls, {max_turns} assistant turns.'
@@ -110,35 +112,77 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
         if sql:
             (output_dir/'submissions'/f'{i}.sql').write_text(sql)
             (directory/'submission.sql').write_text(sql)
-        if i not in gold:
-            record = evaluator.evaluate(i, sql)
-        else:
-            record = dict(instance_id=i, metric=SYNTHETIC_METRIC, score=0, status='missing_submission')
-            if sql:
-                try:
-                    pred = evaluator.service.query(task['db'], sql, 1000, 10)
-                    matched = compare_rows(pred, gold[i])
-                    record.update(score=int(matched), status='correct' if matched else 'incorrect')
-                except sqlite3.Error as exc:
-                    record.update(status='execution_error', error=str(exc))
-                except (ValueError, OverflowError) as exc:
-                    record.update(score=None, status='evaluation_error', error=str(exc))
+        def evaluate():
+            if i not in gold:
+                record = evaluator.evaluate(i, sql)
+            else:
+                record = dict(instance_id=i, metric=SYNTHETIC_METRIC, score=0, status='missing_submission')
+                if sql:
+                    try:
+                        pred = evaluator.service.query(task['db'], sql, 1000, 10)
+                        matched = compare_rows(pred, gold[i])
+                        record.update(score=int(matched), status='correct' if matched else 'incorrect')
+                    except sqlite3.Error as exc:
+                        record.update(status='execution_error', error=str(exc))
+                    except (ValueError, OverflowError) as exc:
+                        record.update(score=None, status='evaluation_error', error=str(exc))
+            return record
+        record = await asyncio.to_thread(evaluate)
         record.update(evaluation_id=digest([str(output_dir), i, result.get('run_id')]),
                       trace_id=result.get('trace_id'), execution_id=result.get('execution_id'))
         save(record_path, record)
         from sql_evolution.tracing import enqueue_scores
         enqueue_scores(output_dir, record)
-        records.append(record)
-        processed += 1
-        if processed % 5 == 0 or record['score'] is None:
-            log_progress(output_dir, label=label)
-            last_logged = len(records)
         if record['score'] is None:
             raise RuntimeError('Evaluation infrastructure error: ' + i)
+        return record, True
+
+    queue = asyncio.Queue()
+    for index, task in enumerate(tasks):
+        queue.put_nowait((index, task))
+    stopped = asyncio.Event()
+    failures = []
+
+    async def worker():
+        nonlocal processed, last_logged
+        while not stopped.is_set():
+            try:
+                index, task = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                record, newly_evaluated = await process(task)
+                by_index[index] = record
+                if newly_evaluated:
+                    processed += 1
+                    if processed % 5 == 0:
+                        log_progress(output_dir, label=label)
+                        last_logged = len(by_index)
+            except Exception as exc:
+                failures.append(exc)
+                stopped.set()
+                log_progress(output_dir, label=label + ' — ошибка, ожидаем активных воркеров')
+            finally:
+                queue.task_done()
+
+    running = [asyncio.create_task(worker()) for _ in range(min(workers, len(tasks)))]
+    try:
+        await asyncio.gather(*running)
+    except BaseException:
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+        log_progress(output_dir, label=label + ' — прервано')
+        raise
+    finally:
+        records = [by_index[i] for i in sorted(by_index)]
+        # Persist successes even when a sibling failed; resume reads per-task records.
+        for filename in ('evaluation.jsonl', 'results.jsonl'):
+            (output_dir/filename).write_text(''.join(json.dumps(r, ensure_ascii=False)+'\n' for r in records))
+    if failures:
+        raise failures[0]
     if last_logged != len(records):
         log_progress(output_dir, label=label + ' — завершено')
-    for filename, values in [('evaluation.jsonl', records), ('results.jsonl', records)]:
-        (output_dir/filename).write_text(''.join(json.dumps(r, ensure_ascii=False)+'\n' for r in values))
     result = summary(records, provenance)
     save(output_dir/'summary.json', result)
     return records, result

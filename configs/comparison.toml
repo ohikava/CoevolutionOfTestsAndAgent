@@ -19,3 +19,6 @@ max_turns = 12
 generation_max_tool_calls = 40
 generation_max_turns = 20
 logging_mode = "content"
+
+network_max_attempts = 3
+network_retry_delay_seconds = 2.0

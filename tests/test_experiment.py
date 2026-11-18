@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 from sql_evolution.datasets import save, read, snapshot, make_split
-from sql_evolution.experiment import Experiment, DEFAULTS, prepare
+from sql_evolution.experiment import Experiment, DEFAULTS, prepare, upgrade_runner, fingerprint, resume_fingerprint, ROOT
 from sql_evolution.reporting import stability
 from sql_evolution.accounting import collect, totals
 from sql_evolution.optimizer import build_context
@@ -123,7 +123,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.directory/'split-42/replicate-0/dynamic/checkpoints/30.json').exists())
 
     async def test_provider_failure_preserves_other_arm_and_resume(self):
-        experiment=await self.create_run()
+        experiment=await self.create_run(self.config(network_max_attempts=1, network_retry_delay_seconds=0))
         self.fail_at='candidate_validation'
         with self.assertRaisesRegex(RuntimeError,'interrupted'):
             await experiment.run()
@@ -138,6 +138,80 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(totals(ledger)['cost_usd'])
         self.assertGreater(totals(ledger)['known_cost_usd'],0)
         self.assertTrue(any(r['attempt']==2 for r in ledger))
+
+    async def test_transient_provider_error_retries_and_accounts_for_both_attempts(self):
+        experiment=await self.create_run(self.config(network_retry_delay_seconds=0))
+        self.fail_at='initial_train'
+        result=await experiment.run()
+        self.assertEqual(result['status'],'complete')
+        failures=[r for r in collect(self.directory) if r['status']=='error']
+        self.assertEqual(len(failures),1)
+        self.assertTrue(any(r['attempt']==2 for r in collect(self.directory)))
+        self.assertEqual(len(collect(self.directory)),len(self.calls))
+        finished=len(self.calls)
+        await Experiment(self.directory,role_runner=self.fake).run()
+        self.assertEqual(len(self.calls),finished)
+
+    async def test_bounded_retries_stop_after_three_attempts(self):
+        experiment=await self.create_run(self.config(network_retry_delay_seconds=0))
+        calls=[]
+        async def unavailable(role,message,*,run_dir,**kwargs):
+            run_dir.mkdir()
+            calls.append(run_dir)
+            save(run_dir/'result.json',{'status':'error','usage':{'totalTokens':1}})
+            raise RuntimeError('UND_ERR_CONNECT_TIMEOUT')
+        experiment.role_runner=unavailable
+        with self.assertRaisesRegex(RuntimeError,'CONNECT_TIMEOUT'):
+            await experiment.execute('agent','question',self.directory/'unavailable',metadata={})
+        self.assertEqual(len(calls),3)
+        self.assertEqual(len(collect(self.directory)),3)
+
+    async def test_runner_upgrade_keeps_partial_results_and_frozen_manifest(self):
+        experiment=await self.create_run(self.config(network_retry_delay_seconds=0))
+        manifest_path=self.directory/'manifest.json'
+        manifest=read(manifest_path)
+        current=manifest['files'].copy()
+        manifest['files'][str(ROOT/'src/sql_evolution/batch.py')]='old-batch-hash'
+        manifest['files'].pop(str(ROOT/'src/sql_evolution/progress.py'),None)
+        save(manifest_path,manifest)
+        legacy=manifest['files'].copy()
+        failed=False
+        original=self.fake
+        async def partially_fail(role,message,**kwargs):
+            nonlocal failed
+            context=__import__('sql_evolution.tracing',fromlist=['experiment_context']).experiment_context.get()
+            if not failed and role=='agent' and context['arm']=='static' and len(self.calls)==1:
+                failed=True
+                kwargs['run_dir'].mkdir()
+                raise ValueError('Permanent test failure')
+            return await original(role,message,**kwargs)
+        with patch('sql_evolution.experiment.fingerprint',return_value=legacy):
+            with self.assertRaisesRegex(RuntimeError,'interrupted'):
+                await Experiment(self.directory,role_runner=partially_fail).run()
+        static_calls=[c for c in self.calls if c['arm']=='static']
+        completed_id=static_calls[0]['task_id']
+        with self.assertRaisesRegex(ValueError,'changed'):
+            await Experiment(self.directory,role_runner=self.fake).run()
+        upgrade_runner(self.directory)
+        self.assertEqual(read(manifest_path),manifest)
+        self.assertEqual(resume_fingerprint(self.directory,manifest),current)
+        result=await Experiment(self.directory,role_runner=self.fake).run()
+        self.assertEqual(result['status'],'complete')
+        count=sum(c['task_id']==completed_id and c['arm']=='static' and c['phase']=='initial_train' for c in self.calls)
+        self.assertEqual(count,1)
+        self.assertTrue((self.directory/'runner-upgrades.json').exists())
+        changed=current.copy()
+        changed[str(self.data/'spider2-lite.jsonl')]='changed-data'
+        with patch('sql_evolution.experiment.fingerprint',return_value=changed):
+            with self.assertRaisesRegex(ValueError,'Cannot upgrade'):
+                upgrade_runner(self.directory)
+
+    def test_retry_classification_avoids_permanent_and_solver_failures(self):
+        from sql_evolution.retries import transient_error
+        for message in ('UND_ERR_CONNECT_TIMEOUT','HTTP 503','429 Too many requests','ECONNRESET'):
+            self.assertTrue(transient_error(RuntimeError(message)))
+        for message in ('Turn budget exhausted (12)','Invalid API key','HTTP 401 unauthorized','SQL syntax error','No such file'):
+            self.assertFalse(transient_error(RuntimeError(message)))
 
     async def test_regression_applies_and_last_version_persists(self):
         self.regress=True

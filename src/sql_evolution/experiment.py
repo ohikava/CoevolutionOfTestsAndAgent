@@ -6,6 +6,7 @@ import difflib
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -34,7 +35,7 @@ DEFAULTS = dict(arms=['static', 'dynamic'], split_seeds=[42], replicates=3,
     target_operator='>=', min_stable_checkpoints=3, generated_per_iteration=3,
     update_policy='always_valid', max_tool_calls=20, max_turns=12,
     generation_max_tool_calls=40, generation_max_turns=20, reviewer_attempts=2,
-    generation_attempts=1, logging_mode='metadata', semantic_validation_policy='independent_sql')
+    generation_attempts=1, network_max_attempts=3, network_retry_delay_seconds=2.0, logging_mode='metadata', semantic_validation_policy='independent_sql')
 
 
 def configuration(path):
@@ -51,6 +52,11 @@ def configuration(path):
     for key, upper in [('max_tool_calls',100), ('max_turns',100), ('generation_max_tool_calls',100), ('generation_max_turns',100), ('generated_per_iteration',20)]:
         if type(cfg[key]) is not int or not 1 <= cfg[key] <= upper:
             raise ValueError(f'Invalid {key}')
+    if type(cfg['network_max_attempts']) is not int or not 1 <= cfg['network_max_attempts'] <= 10:
+        raise ValueError('network_max_attempts must be between 1 and 10')
+    delay = cfg['network_retry_delay_seconds']
+    if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or not 0 <= delay <= 60:
+        raise ValueError('network_retry_delay_seconds must be between 0 and 60')
     cp = cfg['checkpoint_iterations']
     if not cp or any(type(i) is not int for i in cp) or sorted(set(cp)) != cp or cp[0] != 0 or cp[-1] != cfg['max_iterations']:
         raise ValueError('Checkpoint schedule must increase from zero to horizon')
@@ -69,6 +75,51 @@ def fingerprint(data_dir):
     for folder in (ROOT/'prompts', ROOT/'skills', ROOT/'.pi', ROOT/'src/sql_evolution', data_dir):
         files.extend(p for p in folder.rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc')
     return {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(set(files)) if p.is_file()}
+
+
+# Only orchestration/progress modules may be explicitly upgraded on resume.
+# Model instructions, SQL tooling, evaluators, data and frozen cache identities stay strict.
+RUNNER_UPGRADE_FILES = {str((ROOT/'src/sql_evolution'/name).resolve()) for name in
+                        ('experiment.py', 'batch.py', 'progress.py', 'retries.py')}
+
+
+def resume_fingerprint(directory, manifest):
+    audit = directory/'runner-upgrades.json'
+    expected = dict(manifest['files'])
+    if audit.exists():
+        history = read(audit)
+        for upgrade in history:
+            if upgrade['original_files_sha256'] != digest(manifest['files']):
+                raise ValueError('Runner upgrade audit does not match original manifest')
+            for path, change in upgrade['changes'].items():
+                if path not in RUNNER_UPGRADE_FILES or expected.get(path) != change['before']:
+                    raise ValueError('Invalid runner upgrade audit')
+                if change['after'] is None:
+                    expected.pop(path, None)
+                else:
+                    expected[path] = change['after']
+    return expected
+
+
+def upgrade_runner(directory):
+    """Explicit, audited upgrade of orchestration only; never rewrite the manifest."""
+    manifest = read(directory/'manifest.json')
+    expected = resume_fingerprint(directory, manifest)
+    current = fingerprint(Path(manifest['data_dir']))
+    changed = {p for p in set(expected) | set(current) if expected.get(p) != current.get(p)}
+    if changed - RUNNER_UPGRADE_FILES:
+        raise ValueError('Cannot upgrade model/runtime/evaluator/data changes: ' +
+                         ', '.join(sorted(changed - RUNNER_UPGRADE_FILES)))
+    if not changed:
+        return
+    path = directory/'runner-upgrades.json'
+    history = read(path) if path.exists() else []
+    history.append({'created_at': time.time(), 'original_files_sha256':digest(manifest['files']),
+        'reason':'Explicit --upgrade-runner: progress logging and bounded transient retries',
+        'changes':{p:{'before':expected.get(p),'after':current.get(p)} for p in sorted(changed)},
+        'retry_defaults':{'network_max_attempts':3,'network_retry_delay_seconds':2.0}})
+    save(path, history)
+    print('Runner upgrade recorded; original manifest and completed evaluations retained.', flush=True)
 
 
 def prepare(directory, cfg, data_dir):
@@ -155,6 +206,25 @@ class Experiment:
         save(self.root/'state.json', self.state)
 
     async def execute(self, role, message, directory, *, metadata, **kwargs):
+        from sql_evolution.retries import transient_error
+        maximum = self.cfg.get('network_max_attempts', 3)
+        delay = self.cfg.get('network_retry_delay_seconds', 2.0)
+        for network_attempt in range(1, maximum + 1):
+            try:
+                return await self._execute_attempt(role, message, directory,
+                    metadata={**metadata, 'network_attempt':network_attempt,
+                              'network_max_attempts':maximum}, **kwargs)
+            except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
+                if not transient_error(exc) or network_attempt == maximum:
+                    raise
+                pause = min(60, delay * 2 ** (network_attempt - 1))
+                print(f"[retry] {metadata.get('arm', role)} "
+                      f"{metadata.get('task_id') or metadata.get('phase', role)}: "
+                      f"{type(exc).__name__}: {exc}; "
+                      f"retry {network_attempt + 1}/{maximum} in {pause:g}s", flush=True)
+                await asyncio.sleep(pause)
+
+    async def _execute_attempt(self, role, message, directory, *, metadata, **kwargs):
         directory.mkdir(parents=True, exist_ok=True)
         done = directory/'completed.json'
         if done.exists():
@@ -405,9 +475,11 @@ class Experiment:
             session_id.reset(token)
 
     async def run(self, service_url=None):
-        if fingerprint(self.data_dir) != self.manifest['files']:
+        if fingerprint(self.data_dir) != resume_fingerprint(self.root, self.manifest):
             raise ValueError('Code, runtime, locks or data changed since experiment creation')
         splits = read(self.root/'split.json')
+        self.state['status'] = 'training'
+        self.commit()
         async with sql_service(self.data_dir, service_url) as self.url:
             errors = []
             for split in splits:
@@ -453,6 +525,8 @@ class Experiment:
 
 
 async def launch(args):
+    if args.upgrade_runner and not args.resume:
+        raise ValueError('--upgrade-runner requires --resume')
     if args.resume:
         directory=args.resume.resolve()
         if args.config and configuration(args.config) != read(directory/'config.json'):
@@ -466,6 +540,11 @@ async def launch(args):
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise RuntimeError('Another runner owns this experiment')
+    if args.upgrade_runner:
+        upgrade_runner(directory)
+    print(f'Experiment: {directory}', flush=True)
+    if args.resume:
+        print('Resuming saved tasks and checkpoints; completed evaluations are reused.', flush=True)
     if args.dry_run:
         print(json.dumps({'run_dir':str(directory),'status':'prepared','config':read(directory/'config.json')},indent=2))
         return
@@ -498,6 +577,8 @@ def main():
     parser.add_argument('--config',type=Path)
     parser.add_argument('--output-dir',type=Path)
     parser.add_argument('--resume',type=Path)
+    parser.add_argument('--upgrade-runner', action='store_true',
+                        help='Audit and accept changes limited to runner/progress/retry modules on resume')
     parser.add_argument('--service-url')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--langfuse',action='store_true')

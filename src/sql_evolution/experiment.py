@@ -46,7 +46,7 @@ GEPA_MODEL_CONCURRENCY = 8
 GEPA_DEFAULTS = dict(validation_fraction=.20, gepa_components='full',
                      reflection_minibatch_size=3, max_metric_calls=5000, training_only=False,
                      training_protocol='budget', update_policy='strict_improvement',
-                     max_concurrent_model_calls=GEPA_MODEL_CONCURRENCY)
+                     max_concurrent_model_calls=GEPA_MODEL_CONCURRENCY, max_parallel_pairs=2)
 GEPA_SEARCH = dict(candidate_selection_strategy='pareto', frontier_type='instance',
                    acceptance_criterion='strict_improvement', val_evaluation_policy='full_eval',
                    module_selector='round_robin', use_merge=False, mutations_per_round=1,
@@ -92,7 +92,7 @@ def configuration(path):
                 or cfg['failure_policy'] != 'strict'
                 or any(cfg[k] != v for k, v in GEPA_SEARCH.items())):
             raise ValueError('Invalid GEPA comparison settings')
-        for k in ('reflection_minibatch_size', 'max_metric_calls', 'max_concurrent_model_calls'):
+        for k in ('reflection_minibatch_size', 'max_metric_calls', 'max_concurrent_model_calls', 'max_parallel_pairs'):
             if type(cfg[k]) is not int or cfg[k] < 1:
                 raise ValueError(f'{k} must be a positive integer')
     for key in ('replicates', 'max_iterations', 'min_stable_checkpoints', 'reviewer_attempts', 'generation_attempts'):

@@ -78,7 +78,7 @@ async def evaluate_frozen(experiment, splits, frozen):
                 raise RuntimeError('Invalid frozen holdout evaluation')
             immutable(result_path, dict(agent_hash=sha, dataset_sha256=dataset['sha256'], records=records, score=score))
 
-    await run_pairs(frozen, evaluate_arm)
+    await run_pairs(frozen, evaluate_arm, max_parallel_pairs=experiment.cfg['max_parallel_pairs'])
 
 
 def evaluate_stability(points, cfg):

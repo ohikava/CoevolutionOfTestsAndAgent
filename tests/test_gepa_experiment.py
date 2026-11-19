@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from sql_evolution.datasets import make_split, read, save
 from sql_evolution.experiment import Experiment, configuration, prepare
-from sql_evolution.gepa_experiment import GEPAAdapter, candidate_texts, decode_candidate
+from sql_evolution.gepa_experiment import GEPAAdapter, candidate_texts, decode_candidate, run_pairs
 from sql_evolution.gepa_reporting import budget_points
 from sql_evolution.tracing import experiment_context
 
@@ -31,9 +31,9 @@ def prepare_fixture(tmp_path):
     for task in tasks:
         (gold/'exec_result'/f"{task['instance_id']}.csv").write_text('x\n1\n2\n2\n')
 
-    def start(extra=''):
+    def start(extra='', *, replicates=1):
         config = tmp_path/'test.toml'
-        config.write_text('arms = ["gepa", "gepa_dynamic"]\nreplicates = 1\nmax_iterations = 3\n'
+        config.write_text(f'arms = ["gepa", "gepa_dynamic"]\nreplicates = {replicates}\nmax_iterations = 3\n'
                           'reflection_minibatch_size = 5\ngepa_components = "prompt"\n'
                           'candidate_repair_attempts = 0\ngenerated_per_iteration = 1\n'
                           'network_max_attempts = 1\n' + extra)
@@ -93,6 +93,120 @@ class GEPAExperimentTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         return prepare_fixture(Path(temporary.name))
+
+    def test_pair_queue_refills_without_waiting_for_slower_pair(self):
+        plans = [dict(split_seed=42, replicate_id=replicate, arm=arm)
+                 for replicate in range(3) for arm in ('gepa', 'gepa_dynamic')]
+
+        async def exercise():
+            gates = [asyncio.Event() for _ in range(3)]
+            running = [set() for _ in range(3)]
+            ready = [asyncio.Event() for _ in range(3)]
+
+            async def run_arm(plan):
+                pair = plan['replicate_id']
+                arm = plan['arm']
+                running[pair].add(arm)
+                if len(running[pair]) == 2:
+                    ready[pair].set()
+                await gates[pair].wait()
+                running[pair].remove(arm)
+
+            task = asyncio.create_task(run_pairs(plans, run_arm, max_parallel_pairs=2))
+            for event in ready[:2]:
+                await asyncio.wait_for(event.wait(), timeout=5)
+            self.assertFalse(ready[2].is_set())
+            gates[1].set()
+            await asyncio.wait_for(ready[2].wait(), timeout=5)
+            self.assertEqual([len(arms) for arms in running], [2, 0, 2])
+            gates[0].set()
+            gates[2].set()
+            await asyncio.wait_for(task, timeout=5)
+
+        asyncio.run(exercise())
+
+    def test_pair_queue_drains_active_pairs_after_failure(self):
+        plans = [dict(split_seed=42, replicate_id=replicate, arm=arm)
+                 for replicate in range(3) for arm in ('gepa', 'gepa_dynamic')]
+
+        async def exercise():
+            both_pairs_started = asyncio.Event()
+            failure_triggered = asyncio.Event()
+            finish_other_pair = asyncio.Event()
+            other_pair_finished = asyncio.Event()
+            finish_sibling = asyncio.Event()
+            started, finished = set(), set()
+
+            async def run_arm(plan):
+                pair = plan['replicate_id']
+                arm = plan['arm']
+                started.add((pair, arm))
+                if len(started) == 4:
+                    both_pairs_started.set()
+                if (pair, arm) == (0, 'gepa'):
+                    await both_pairs_started.wait()
+                    failure_triggered.set()
+                    raise RuntimeError('pair failed')
+                if pair == 1:
+                    await finish_other_pair.wait()
+                elif pair == 0:
+                    await finish_sibling.wait()
+                finished.add((pair, arm))
+                if (1, 'gepa') in finished and (1, 'gepa_dynamic') in finished:
+                    other_pair_finished.set()
+
+            task = asyncio.create_task(run_pairs(plans, run_arm, max_parallel_pairs=2))
+            await asyncio.wait_for(failure_triggered.wait(), timeout=5)
+            finish_other_pair.set()
+            await asyncio.wait_for(other_pair_finished.wait(), timeout=5)
+            self.assertFalse(task.done())
+            finish_sibling.set()
+            with self.assertRaisesRegex(RuntimeError, 'pair failed'):
+                await asyncio.wait_for(task, timeout=5)
+            self.assertEqual({pair for pair, _ in started}, {0, 1})
+            self.assertEqual(finished, {(0, 'gepa_dynamic'), (1, 'gepa'), (1, 'gepa_dynamic')})
+
+        asyncio.run(exercise())
+
+    def test_two_pairs_share_model_slots_and_freeze_before_holdout(self):
+        root, _, _, _, experiment = self.fixture()(
+            'budget_checkpoints_usd = [0.15, 0.30, 0.50]\nmax_parallel_pairs = 2\nmax_concurrent_model_calls = 4\n',
+            replicates=2)
+
+        async def exercise():
+            runner = experiment()
+            fake = runner.role_runner
+            at_baseline = set()
+            ready = asyncio.Event()
+            active = peak = 0
+
+            async def provider(role, message, **kwargs):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                try:
+                    meta = experiment_context.get()
+                    if meta['phase'] == 'gepa_valset' and meta['iteration'] == 0:
+                        at_baseline.add((meta['replicate_id'], meta['arm']))
+                        if len(at_baseline) == 4:
+                            ready.set()
+                        await asyncio.wait_for(ready.wait(), timeout=5)
+                    if meta['phase'] == 'checkpoint_holdout':
+                        state = read(root/'state.json')
+                        self.assertTrue(state['training_frozen'])
+                        self.assertEqual(len(state['arms']), 4)
+                        self.assertTrue(all(arm['status'] == 'trained' for arm in state['arms'].values()))
+                    await asyncio.sleep(0)
+                    return await fake(role, message, **kwargs)
+                finally:
+                    active -= 1
+
+            runner.role_runner = provider
+            result = await runner.run()
+            self.assertEqual(peak, 4)
+            self.assertEqual(result['primary_pairs_complete'], 2)
+
+        asyncio.run(exercise())
 
     def test_gepa_offline_protocol(self):
         root, split, calls, _, experiment = self.fixture()(

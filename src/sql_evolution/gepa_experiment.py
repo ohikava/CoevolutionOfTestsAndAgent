@@ -548,13 +548,30 @@ def arm_dir(root, plan):
     return root/f"split-{plan['split_seed']}"/f"replicate-{plan['replicate_id']}"/plan['arm']
 
 
-async def run_pairs(plans, run_arm):
-    """Finish both arms in a pair before surfacing failures or starting another pair."""
-    for _, pair in groupby(plans, key=lambda plan: (plan['split_seed'], plan['replicate_id'])):
-        results = await asyncio.gather(*(run_arm(plan) for plan in pair), return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+async def run_pairs(plans, run_arm, *, max_parallel_pairs):
+    """Refill pair slots as they free up. Drain active pairs on failure."""
+    pairs = [tuple(pair) for _, pair in groupby(plans, key=lambda plan: (plan['split_seed'], plan['replicate_id']))]
+    pending = iter(pairs)
+    failure = None
+
+    async def run_one_arm(plan):
+        nonlocal failure
+        try:
+            await run_arm(plan)
+        except (Exception, asyncio.CancelledError) as exc:
+            if failure is None:
+                failure = exc
+
+    async def worker():
+        while failure is None:
+            pair = next(pending, None)
+            if pair is None:
+                return
+            await asyncio.gather(*(run_one_arm(plan) for plan in pair))
+
+    await asyncio.gather(*(worker() for _ in range(min(max_parallel_pairs, len(pairs)))))
+    if failure is not None:
+        raise failure
 
 
 async def train_arm(experiment, split, plan):
@@ -613,7 +630,8 @@ async def run_comparison(experiment, service_url):
                 experiment.state.update(status='training')
                 experiment.state.pop('error', None)
                 experiment.commit()
-                await run_pairs(plans, lambda plan: train_arm(experiment, splits[plan['split_seed']], plan))
+                await run_pairs(plans, lambda plan: train_arm(experiment, splits[plan['split_seed']], plan),
+                                max_parallel_pairs=experiment.cfg['max_parallel_pairs'])
                 frozen = freeze_plan(experiment, splits, plans)
                 immutable(root/'holdout-plan.json', frozen)
                 experiment.state.update(training_frozen=True, status='holdout', holdout_plan_sha256=digest(frozen))

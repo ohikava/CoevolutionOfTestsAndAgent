@@ -701,12 +701,14 @@ after accepted edits. Both arms use GEPA 0.1.4, the same paired search seed and
 a fixed validation set for version selection. Holdout evaluation starts after
 every trajectory and every budget checkpoint selection has been frozen.
 
-Within each split and repeat, the two arms run concurrently during training and
-holdout. Each arm defaults to four SQL task workers. Set
-`max_concurrent_model_calls` in the GEPA profile to cap active Pi sessions across
-both arms and all model roles. The default is eight. Provider HTTP 429 responses
-pause new attempts in both arms. A failed arm leaves completed sibling work
-available on resume.
+Both arms of a pair run concurrently. During training and holdout, the runner
+starts the next split and repeat as soon as a pair slot is free. The default
+`max_parallel_pairs` is two. Set it to one for a sequential pair schedule.
+Each arm defaults to four SQL task workers. The `max_concurrent_model_calls`
+setting caps active Pi sessions across all pairs and roles at eight by default.
+Provider HTTP 429 responses pause new attempts across the experiment. If an arm
+fails, active pairs finish and save their work before the runner reports the
+failure. Resume reuses completed work and processes the remaining pairs.
 
 Prepare the main schedule and verify the splits without model calls.
 

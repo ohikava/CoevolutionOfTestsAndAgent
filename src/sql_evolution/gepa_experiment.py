@@ -5,6 +5,7 @@ from contextlib import suppress
 from copy import deepcopy
 import difflib
 from functools import wraps
+from itertools import groupby
 import json
 import random
 import threading
@@ -76,6 +77,16 @@ class TaskIds:
 
 class SearchStopped(BaseException):
     """Stop before starting a new stage, including inside GEPA reflection."""
+
+
+class SearchLogger:
+    """Log one GEPA arm without redirecting process-wide stdout and stderr."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def log(self, message):
+        print(message, file=self.stream, flush=True)
 
 
 def critical(callback):
@@ -482,18 +493,21 @@ class GEPAAdapter:
     def search(self):
         if (self.root/'engine-checkpoint-created.json').exists() and not self.state_path.exists():
             raise ValueError('Missing confirmed GEPA engine checkpoint')
+        engine_dir = self.state_path.parent
+        engine_dir.mkdir(parents=True, exist_ok=True)
         try:
             # Use GEPA's Pareto implementation with the same RNG as its epoch sampler.
             # Holding both objects here lets the adapter checkpoint their search state.
-            optimize(candidate_texts(self.experiment.base, self.mode), self.train_ids, self.validation_ids,
-                     adapter=self, reflection_lm=self.reflect, run_dir=str(self.root/'engine'),
-                     callbacks=[self], stop_callbacks=self.stop, seed=self.plan['search_seed'],
-                     candidate_selection_strategy=ParetoCandidateSelector(self.rng), batch_sampler=self.sampler,
-                     frontier_type=self.cfg['frontier_type'], acceptance_criterion=self.cfg['acceptance_criterion'],
-                     module_selector=self.cfg['module_selector'], use_merge=self.cfg['use_merge'],
-                     val_evaluation_policy=self.cfg['val_evaluation_policy'],
-                     skip_perfect_score=self.cfg['skip_perfect_score'],
-                     max_metric_calls=self.cfg['max_metric_calls'], raise_on_exception=True)
+            with (engine_dir/'run_log.txt').open('a', encoding='utf-8') as stream:
+                optimize(candidate_texts(self.experiment.base, self.mode), self.train_ids, self.validation_ids,
+                         adapter=self, reflection_lm=self.reflect, run_dir=str(engine_dir), logger=SearchLogger(stream),
+                         callbacks=[self], stop_callbacks=self.stop, seed=self.plan['search_seed'],
+                         candidate_selection_strategy=ParetoCandidateSelector(self.rng), batch_sampler=self.sampler,
+                         frontier_type=self.cfg['frontier_type'], acceptance_criterion=self.cfg['acceptance_criterion'],
+                         module_selector=self.cfg['module_selector'], use_merge=self.cfg['use_merge'],
+                         val_evaluation_policy=self.cfg['val_evaluation_policy'],
+                         skip_perfect_score=self.cfg['skip_perfect_score'],
+                         max_metric_calls=self.cfg['max_metric_calls'], raise_on_exception=True)
         except SearchStopped:
             if self.stop_reason != 'dollar_budget':
                 raise
@@ -532,6 +546,15 @@ class GEPAAdapter:
 
 def arm_dir(root, plan):
     return root/f"split-{plan['split_seed']}"/f"replicate-{plan['replicate_id']}"/plan['arm']
+
+
+async def run_pairs(plans, run_arm):
+    """Finish both arms in a pair before surfacing failures or starting another pair."""
+    for _, pair in groupby(plans, key=lambda plan: (plan['split_seed'], plan['replicate_id'])):
+        results = await asyncio.gather(*(run_arm(plan) for plan in pair), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
 
 async def train_arm(experiment, split, plan):
@@ -590,8 +613,7 @@ async def run_comparison(experiment, service_url):
                 experiment.state.update(status='training')
                 experiment.state.pop('error', None)
                 experiment.commit()
-                for plan in plans:
-                    await train_arm(experiment, splits[plan['split_seed']], plan)
+                await run_pairs(plans, lambda plan: train_arm(experiment, splits[plan['split_seed']], plan))
                 frozen = freeze_plan(experiment, splits, plans)
                 immutable(root/'holdout-plan.json', frozen)
                 experiment.state.update(training_frozen=True, status='holdout', holdout_plan_sha256=digest(frozen))

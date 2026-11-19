@@ -7,7 +7,7 @@ from sql_evolution.accounting import collect, totals
 from sql_evolution.artifacts import version_hash
 from sql_evolution.datasets import digest, read, save, snapshot
 from sql_evolution.generator import question_key
-from sql_evolution.gepa_experiment import arm_dir, immutable
+from sql_evolution.gepa_experiment import arm_dir, immutable, run_pairs
 from sql_evolution.reporting import chart, paired, stability, write_csv
 
 
@@ -54,7 +54,8 @@ def freeze_plan(experiment, splits, plans):
 async def evaluate_frozen(experiment, splits, frozen):
     if not experiment.state['training_frozen']:
         raise RuntimeError('Freeze all GEPA trajectories before holdout evaluation')
-    for arm in frozen:
+
+    async def evaluate_arm(arm):
         root = arm_dir(experiment.root, arm)
         split = splits[arm['split_seed']]
         if arm['split_sha256'] != split['sha256']:
@@ -76,6 +77,8 @@ async def evaluate_frozen(experiment, splits, frozen):
             if not score['valid'] or {r['instance_id'] for r in records} != set(split['ids']['holdout']):
                 raise RuntimeError('Invalid frozen holdout evaluation')
             immutable(result_path, dict(agent_hash=sha, dataset_sha256=dataset['sha256'], records=records, score=score))
+
+    await run_pairs(frozen, evaluate_arm)
 
 
 def evaluate_stability(points, cfg):

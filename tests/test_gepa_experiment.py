@@ -41,13 +41,13 @@ def prepare_fixture(tmp_path):
         prepare(root, configuration(config), data)
         split, = read(root/'split.json')
         calls = []
-        injected = {'phase': None}
+        injected = {'phase': None, 'arm': None}
 
         async def fake(role, message, *, run_dir, **kwargs):
             run_dir.mkdir(parents=True)
             meta = experiment_context.get()
             calls.append((dict(meta), message))
-            if injected['phase'] == meta['phase']:
+            if injected['phase'] == meta['phase'] and injected['arm'] in (None, meta['arm']):
                 injected['phase'] = None
                 raise RuntimeError('offline provider unavailable')
             usage = {'totalTokens': 10, 'cost': {'total': .01}}
@@ -95,13 +95,46 @@ class GEPAExperimentTests(unittest.TestCase):
         return prepare_fixture(Path(temporary.name))
 
     def test_gepa_offline_protocol(self):
-        root, split, calls, _, experiment = self.fixture()('budget_checkpoints_usd = [0.15, 0.30, 0.50]\n')
+        root, split, calls, _, experiment = self.fixture()(
+            'budget_checkpoints_usd = [0.15, 0.30, 0.50]\nmax_concurrent_model_calls = 2\n')
         tasks = split['train_initial'] + split['valset'] + split['holdout']
         assert make_split(tasks)['holdout'] == split['holdout']
         assert len(set(sum(split['ids'].values(), []))) == len(tasks)
         assert not calls
         fixed, dynamic = (root/'split-42/replicate-0'/arm for arm in ('gepa', 'gepa_dynamic'))
-        result = asyncio.run(experiment().run())
+        async def run_with_concurrency_checks():
+            runner = experiment()
+            original = runner.role_runner
+            phases = ('gepa_valset', 'checkpoint_holdout')
+            arrivals = {phase: set() for phase in phases}
+            ready = {phase: asyncio.Event() for phase in phases}
+            active = peak = 0
+
+            async def provider(role, message, **kwargs):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                try:
+                    meta = experiment_context.get()
+                    phase = meta['phase']
+                    if phase in phases and meta['iteration'] == 0:
+                        arrivals[phase].add(meta['arm'])
+                        if arrivals[phase] == {'gepa', 'gepa_dynamic'}:
+                            ready[phase].set()
+                        await asyncio.wait_for(ready[phase].wait(), timeout=5)
+                    await asyncio.sleep(0)
+                    return await original(role, message, **kwargs)
+                finally:
+                    active -= 1
+
+            runner.role_runner = provider
+            result = await runner.run()
+            self.assertEqual(peak, 2)
+            return result
+
+        result = asyncio.run(run_with_concurrency_checks())
+        for arm in (fixed, dynamic):
+            self.assertIn('Base program full valset score', (arm/'engine/run_log.txt').read_text())
         assert result['primary_pairs_complete'] == 1
         assert result['primary_delta_accuracy'] == 0
         assert read(fixed/'rounds/0001.json')['accepted']
@@ -163,13 +196,17 @@ class GEPAExperimentTests(unittest.TestCase):
 
                 stack.enter_context(patch.object(GEPAAdapter, 'apply_admission', fail))
             else:
-                injected['phase'] = 'gepa_reflection'
+                injected.update(phase='gepa_reflection', arm='gepa_dynamic')
             with self.assertRaises((RuntimeError, OSError)):
                 asyncio.run(experiment().run())
         assert not read(root/'state.json')['training_frozen']
         assert read(root/'summary.json')['status'] == 'incomplete'
         assert not any(m['phase'] == 'checkpoint_holdout' for m, _ in calls)
+        arms = read(root/'state.json')['arms']
+        assert next(v for k, v in arms.items() if k.endswith(':gepa'))['status'] == 'trained'
+        fixed_train_calls = sum(m['arm'] == 'gepa' for m, _ in calls)
         asyncio.run(experiment().run())
+        assert sum(m['arm'] == 'gepa' and m['phase'] != 'checkpoint_holdout' for m, _ in calls) == fixed_train_calls
         assert sum(m['role'] == 'generator' for m, _ in calls) == 1
         assert sum(m['role'] == 'reviewer' for m, _ in calls) == 2
         admission, = (dynamic/'admissions').glob('*/admission.json')
@@ -218,3 +255,48 @@ class GEPAExperimentTests(unittest.TestCase):
         assert result['arms'][-1]['admission_rate'] == 1/3
         assert not any(m['phase'] == 'checkpoint_holdout' for m, _ in calls)
         assert not (root/'paired-tasks.json').exists()
+
+    def test_shared_cooldown_applies_to_attempt_already_queued_for_slot(self):
+        from sql_evolution.retries import RateLimitGate
+
+        root, _, _, _, experiment = self.fixture()(
+            'budget_checkpoints_usd = [0.50]\nmax_concurrent_model_calls = 1\n')
+
+        async def exercise():
+            runner = experiment()
+            first_started = asyncio.Event()
+            rate_limit_now = asyncio.Event()
+            cooldown_started = asyncio.Event()
+            end_cooldown = asyncio.Event()
+            attempts = []
+            now = 0
+
+            async def wait_for_cooldown(seconds):
+                nonlocal now
+                cooldown_started.set()
+                await end_cooldown.wait()
+                now = max(now, seconds)
+
+            async def provider(role, message, *, run_dir, **kwargs):
+                run_dir.mkdir(parents=True)
+                attempts.append(role)
+                if len(attempts) == 1:
+                    first_started.set()
+                    await rate_limit_now.wait()
+                    raise RuntimeError('HTTP 429 Too Many Requests')
+                return {'status': 'completed', 'answer': 'done', 'usage': {'cost': {'total': .01}}}
+
+            runner.role_runner = provider
+            runner.rate_limit_gate = RateLimitGate(clock=lambda: now, sleep=wait_for_cooldown)
+            first = asyncio.create_task(runner.execute('reflection', 'test', root/'first', metadata={'arm': 'gepa'}))
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            second = asyncio.create_task(runner.execute('generator', 'test', root/'second', metadata={'arm': 'gepa_dynamic'}))
+            await asyncio.sleep(0)
+            rate_limit_now.set()
+            await asyncio.wait_for(cooldown_started.wait(), timeout=5)
+            self.assertEqual(attempts, ['reflection'])
+            end_cooldown.set()
+            await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+            self.assertCountEqual(attempts, ['reflection', 'reflection', 'generator'])
+
+        asyncio.run(exercise())

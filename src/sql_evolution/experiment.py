@@ -1,7 +1,7 @@
 """Fixed-horizon paired experiment. All training precedes all holdout access."""
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import difflib
 import fcntl
 import hashlib
@@ -42,9 +42,11 @@ DEFAULTS = dict(arms=['static', 'dynamic'], split_seeds=[42], replicates=3,
     rate_limit_max_attempts=10, rate_limit_wait_seconds=30.0, rate_limit_max_wait_seconds=300.0, network_max_attempts=3, network_retry_delay_seconds=2.0, logging_mode='metadata', semantic_validation_policy='independent_sql')
 
 GEPA_ARMS = ['gepa', 'gepa_dynamic']
+GEPA_MODEL_CONCURRENCY = 8
 GEPA_DEFAULTS = dict(validation_fraction=.20, gepa_components='full',
                      reflection_minibatch_size=3, max_metric_calls=5000, training_only=False,
-                     training_protocol='budget', update_policy='strict_improvement')
+                     training_protocol='budget', update_policy='strict_improvement',
+                     max_concurrent_model_calls=GEPA_MODEL_CONCURRENCY)
 GEPA_SEARCH = dict(candidate_selection_strategy='pareto', frontier_type='instance',
                    acceptance_criterion='strict_improvement', val_evaluation_policy='full_eval',
                    module_selector='round_robin', use_merge=False, mutations_per_round=1,
@@ -90,7 +92,7 @@ def configuration(path):
                 or cfg['failure_policy'] != 'strict'
                 or any(cfg[k] != v for k, v in GEPA_SEARCH.items())):
             raise ValueError('Invalid GEPA comparison settings')
-        for k in ('reflection_minibatch_size', 'max_metric_calls'):
+        for k in ('reflection_minibatch_size', 'max_metric_calls', 'max_concurrent_model_calls'):
             if type(cfg[k]) is not int or cfg[k] < 1:
                 raise ValueError(f'{k} must be a positive integer')
     for key in ('replicates', 'max_iterations', 'min_stable_checkpoints', 'reviewer_attempts', 'generation_attempts'):
@@ -312,6 +314,8 @@ class Experiment:
         self.state = read(self.root/'state.json')
         from sql_evolution.retries import RateLimitGate
         self.rate_limit_gate = RateLimitGate()
+        self.model_slots = (asyncio.Semaphore(self.cfg.get('max_concurrent_model_calls', GEPA_MODEL_CONCURRENCY))
+                            if self.cfg['arms'] == GEPA_ARMS else nullcontext())
         self.workers = {arm: override if override is not None else self.cfg.get(f'{kind}_workers', 4)
                         for arm, kind, override in zip(self.cfg['arms'], ('static', 'dynamic'),
                                                       (static_workers, dynamic_workers), strict=True)}
@@ -394,12 +398,14 @@ class Experiment:
         network_attempt = 1
         rate_attempt = 1
         while True:
-            await self.rate_limit_gate.wait()
             try:
-                outcome = await self._execute_attempt(role, message, directory,
-                    metadata={**metadata, 'network_attempt':network_attempt,
-                              'network_max_attempts':maximum, 'rate_limit_attempt':rate_attempt,
-                              'rate_limit_max_attempts':rate_maximum}, **kwargs)
+                async with self.model_slots:
+                    # A peer can receive a 429 while this attempt is queued for a slot.
+                    await self.rate_limit_gate.wait()
+                    outcome = await self._execute_attempt(role, message, directory,
+                        metadata={**metadata, 'network_attempt':network_attempt,
+                                  'network_max_attempts':maximum, 'rate_limit_attempt':rate_attempt,
+                                  'rate_limit_max_attempts':rate_maximum}, **kwargs)
                 self.clear_wait(metadata, directory)
                 return outcome
             except (RuntimeError, OSError, TimeoutError, ValueError) as exc:

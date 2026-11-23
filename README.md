@@ -713,8 +713,7 @@ failure. Resume reuses completed work and processes the remaining pairs.
 Prepare the main schedule and verify the splits without model calls.
 
 ```bash
-uv run --locked python -m sql_evolution.experiment \
-  --config configs/gepa-comparison.toml --output-dir runs/gepa-dry-run --dry-run
+./run-experiment.sh comparison --output-dir runs/gepa-dry-run --dry-run
 ```
 
 The pilot uses a single split and repeat, edits the system prompt and measures
@@ -722,16 +721,16 @@ training costs without evaluating holdout. With `npm ci` complete and
 `OPENROUTER_API_KEY` in `.env`, run it with:
 
 ```bash
-uv run --locked --env-file .env python -m sql_evolution.experiment \
-  --config configs/gepa-pilot.toml --output-dir runs/gepa-pilot
+./run-experiment.sh pilot --output-dir runs/gepa-pilot
 ```
 
 Use the pilot's per-phase costs and admission rate to set the provisional
 `budget_checkpoints_usd` in the main profile before preparing the paid run.
 The main profile optimizes the prompt, skill map and individual SQL tool
-descriptions. Resume an interrupted experiment with the same runtime and
-`--resume runs/<run-id>`. The GEPA engine state, round journals and admission
-records let the runner reuse confirmed results.
+descriptions. Use `./run-experiment.sh comparison` for the main run or
+`./run-experiment.sh resume runs/<run-id>` to continue an existing run with the
+same runtime. The GEPA engine state, round journals and admission records let
+the runner reuse confirmed results.
 
 The main run writes `summary.json`, `paired-tasks.csv`,
 `holdout-by-budget.svg`, `ledger.json` and a `semantic-audit.csv` sample

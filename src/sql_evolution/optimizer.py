@@ -27,7 +27,7 @@ def validate_context(context: dict) -> None:
         raise ValueError("At least one scored development failure is required")
 
 
-def load_observations(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int = 16) -> dict:
+def load_observations(batch_dir: Path, *, max_tool_calls: int = 100, max_turns: int = 100) -> dict:
     """No references, gold SQL, raw reasoning or arbitrary filesystem access."""
     version = load_version(batch_dir / "agent-version.json")
     tasks = json.loads((batch_dir / "tasks.json").read_text())
@@ -76,7 +76,7 @@ def load_observations(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: i
             "max_tool_calls": max_tool_calls, "max_turns": max_turns}
 
 
-def build_context(batch_dir: Path, *, max_tool_calls: int = 30, max_turns: int = 16) -> dict:
+def build_context(batch_dir: Path, *, max_tool_calls: int = 100, max_turns: int = 100) -> dict:
     context = load_observations(batch_dir, max_tool_calls=max_tool_calls, max_turns=max_turns)
     validate_context(context)
     return context

@@ -34,7 +34,7 @@ def compare_rows(pred: dict, gold: dict) -> bool:
 async def run_synthetic(generation_dir: Path, *, agent_version: dict,
                         output_dir: Path, data_dir: Path = DEFAULT_DATA,
                         service_url: str = 'http://127.0.0.1:8000',
-                        max_tool_calls: int = 20, max_turns: int = 12,
+                        max_tool_calls: int = 100, max_turns: int = 100,
                         langfuse: bool = False) -> dict:
     """Provisional scoring; only tasks, never reference metadata, enter solver context."""
     tasks = json.loads((generation_dir / 'tasks.json').read_text())

@@ -30,7 +30,7 @@ def summary(records, provenance):
 
 async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_dir,
                     service_url, execute, metadata=None, provenance=None,
-                    max_tool_calls=20, max_turns=12, langfuse=False, cached=None, environment_hash=None, workers=4):
+                    max_tool_calls=100, max_turns=100, langfuse=False, cached=None, environment_hash=None, workers=4):
     if type(workers) is not int or not 1 <= workers <= 64:
         raise ValueError("workers must be an integer between 1 and 64")
     output_dir = Path(output_dir)

@@ -110,7 +110,7 @@ uv run --locked --env-file .env python -m sql_evolution.agent --all
 
 Имя базы задаёт runner; модель не может подставить другую базу в аргументы инструмента.
 Эталоны SQL, CSV с ответами и oracle tables не передаются агенту.
-По умолчанию выделяются 20 вызовов инструментов, 12 ходов модели и 180 секунд на задачу.
+По умолчанию выделяются 100 вызовов инструментов, 100 ходов модели и 180 секунд на задачу.
 Лимиты вызовов и ходов меняются через `--max-tool-calls` и `--max-turns`, таймаут —
 в `.pi/roles.toml`. В конце бюджета остаётся только `submit_sql`.
 Один SQL-запрос ограничен 10 секундами, результат инструмента — 60000 символами.
@@ -285,7 +285,7 @@ uv run python -m unittest discover -s tests -v
 за пределами интерфейса оптимизатора. Python дополнительно проверяет структуру
 версии перед передачей решателю. Skills — только текст `SKILL.md`, без исполняемых
 вложений. Лимиты: 20 skills, 60000 символов промпта, 30000 на skill, 4000 на описание
-инструмента, 30 вызовов инструментов, 16 ходов оптимизатора и общий таймаут из
+инструмента, 100 вызовов инструментов, 100 ходов оптимизатора и общий таймаут из
 `.pi/roles.toml`.
 
 Сначала нужен новый оценённый прогон: старые прогоны без `agent-version.json` и хеша
@@ -350,7 +350,7 @@ uv run --env-file .env python -m sql_evolution.generator runs/<accepted-optimiza
 Также доступны `--data-dir`, `--service-url`, `--max-tool-calls`, `--max-turns`,
 `--langfuse`, `--focus-ids local097` (фокус на выбранных исходных ошибках).
 Практический старт: `--count 1 --focus-ids <failure-id>`; несколько задач лучше
-генерировать короткими отдельными сессиями. По умолчанию: 5 задач, 40 вызовов инструментов, 20 ходов;
+генерировать короткими отдельными сессиями. По умолчанию: 5 задач, 100 вызовов инструментов, 100 ходов;
 таймаут одного запуска Pi берётся из `.pi/roles.toml`. Генерация заканчивается
 только после сохранения ровно `--count` задач и вызова `finish_generation`.
 Каждый ответ инструмента показывает остаток бюджета и число сохранённых задач.
@@ -597,7 +597,7 @@ optimizer tool budget. An invalid completion attempt can be corrected.
 
 If the model settles without `finish_optimization`, the runner logs `[completion]`
 and prompts the **same live session** to finish (at most two reminders and two extra
-assistant turns within the existing runtime timeout). The candidate is preserved,
+assistant turns, subject to the overall ceiling of 100 turns and the existing runtime timeout). The candidate is preserved,
 extra case reads are disabled, and all new model usage is counted. No diagnosis or
 success marker is fabricated. A persistent refusal is reported as a failed role and handled by the stage recovery
 policy; provider outages enter recovery waiting. The policy is saved in the optimizer execution manifest and

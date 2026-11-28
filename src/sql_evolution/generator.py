@@ -50,7 +50,7 @@ def validate_context(context: dict) -> None:
 
 def build_context(optimization_dir: Path, *, data_dir: Path = DEFAULT_DATA,
                   service_url: str = "http://127.0.0.1:8000", count: int = 5,
-                  max_tool_calls: int = 40, max_turns: int = 20) -> dict:
+                  max_tool_calls: int = 100, max_turns: int = 100) -> dict:
     report = json.loads((optimization_dir / "report.json").read_text())
     if report.get("status") not in ("accepted", "applied", "unchanged"):
         raise ValueError("Generator requires an accepted optimization")
@@ -125,7 +125,7 @@ def validate_candidates(candidates: list[dict], context: dict, service: Database
 
 async def generate(optimization_dir: Path, *, data_dir: Path = DEFAULT_DATA,
                    service_url: str = "http://127.0.0.1:8000", count: int = 5,
-                   max_tool_calls: int = 40, max_turns: int = 20,
+                   max_tool_calls: int = 100, max_turns: int = 100,
                    dry_run: bool = False, output_dir: Path | None = None,
                    langfuse: bool = False, focus_ids: list[str] | None = None) -> dict:
     optimization_dir = optimization_dir.resolve()
@@ -182,8 +182,8 @@ def main():
     parser.add_argument("--service-url", default="http://127.0.0.1:8000")
     parser.add_argument("--count", type=int, default=5)
     parser.add_argument("--focus-ids", nargs="+", help="Limit generation to selected source failures")
-    parser.add_argument("--max-tool-calls", type=int, default=40)
-    parser.add_argument("--max-turns", type=int, default=20)
+    parser.add_argument("--max-tool-calls", type=int, default=100)
+    parser.add_argument("--max-turns", type=int, default=100)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--langfuse", action="store_true")
     args = parser.parse_args()

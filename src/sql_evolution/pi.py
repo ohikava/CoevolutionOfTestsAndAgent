@@ -125,10 +125,10 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
                 "created_at": datetime.now(timezone.utc).isoformat()}
     if optimizer_context is not None:
         manifest["optimizer_completion_policy"] = {"max_reminders": 2,
-            "max_extra_turns": 2, "reserved_tool_calls": min(3, optimizer_context["max_tool_calls"] - 1),
+            "max_extra_turns": min(2, 100 - optimizer_context["max_turns"]), "reserved_tool_calls": min(3, optimizer_context["max_tool_calls"] - 1),
             "tool_budget": "accepted_actions; denied requests remain in traces"}
     if generator_context is not None:
-        manifest["generator_completion_policy"] = {"max_reminders":2,"max_extra_turns":2,
+        manifest["generator_completion_policy"] = {"max_reminders":2,"max_extra_turns":min(2, 100 - generator_context["max_turns"]),
             "reserved_finish_calls":1,"partial_set_allowed":bool(generator_context.get("allow_partial"))}
     if optimizer_context is not None or generator_context is not None:
         manifest["extension_sha256"] = hashlib.sha256(extension.read_bytes()).hexdigest()
@@ -245,7 +245,7 @@ def _recover_usage(run_dir: Path, result: dict) -> None:
 
 async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                    message: str | None, check: bool, timeout: float,
-                   *, max_turns: int = 12, on_event=None) -> dict:
+                   *, max_turns: int = 100, on_event=None) -> dict:
     if not check:
         (run_dir / "input.txt").write_text(message)
     with (run_dir / "stderr.log").open("w") as stderr, (run_dir / "events.jsonl").open("w") as events:
@@ -305,6 +305,7 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                 reminders = 0
                 optimizer = (run_dir / "optimizer-context.json").exists()
                 generator = (run_dir / "generator-context.json").exists()
+                extra_turns = min(2, 100 - max_turns) if optimizer or generator else 0
                 completion_name = "finish_optimization" if optimizer else "finish_generation"
                 completion_file = run_dir / ("optimization.json" if optimizer else "generation.json")
                 while True:
@@ -312,7 +313,7 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                         event = await read()
                         if event.get("type") == "turn_start":
                             turns += 1
-                            limit = max_turns + (2 if (optimizer or generator) and reminders else 0)
+                            limit = max_turns + (extra_turns if reminders else 0)
                             if turns > limit:
                                 raise RuntimeError(f"Turn budget exhausted ({limit})")
                         if event.get("type") == "tool_execution_end":
@@ -335,12 +336,12 @@ async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
                         raise RuntimeError(last.get("errorMessage") or last["stopReason"])
                     if not (optimizer or generator) or completion_file.exists():
                         break
-                    if reminders >= 2 or turns >= max_turns + 2:
-                        raise RuntimeError(f"{'Optimizer' if optimizer else 'Generator'} finished without {completion_name} after 2 completion reminders")
+                    if reminders >= 2 or turns >= max_turns + extra_turns:
+                        raise RuntimeError(f"{'Optimizer' if optimizer else 'Generator'} finished without {completion_name} after {reminders} completion reminders")
                     reminders += 1
                     from sql_evolution.datasets import save
                     save(run_dir / ("optimizer-finalization.json" if optimizer else "generator-finalization.json"), {"reminder": reminders,
-                        "max_reminders": 2, "max_extra_turns": 2})
+                        "max_reminders": 2, "max_extra_turns": extra_turns})
                     print(f"[completion] {'optimizer' if optimizer else 'generator'}: {completion_name} missing; "
                           f"continuing the same session ({reminders}/2)", flush=True)
                     reminder = (

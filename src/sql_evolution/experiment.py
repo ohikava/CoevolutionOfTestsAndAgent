@@ -36,8 +36,8 @@ DEFAULTS = dict(arms=['static', 'dynamic'], split_seeds=[42], replicates=3,
     split_mode='task', train_fraction=.8, training_protocol='fixed_horizon',
     max_iterations=30, checkpoint_iterations=list(range(31)), holdout_target_accuracy=.8,
     target_operator='>=', min_stable_checkpoints=3, generated_per_iteration=3,
-    update_policy='always_valid', max_tool_calls=20, max_turns=12,
-    generation_max_tool_calls=40, generation_max_turns=20, reviewer_attempts=2,
+    update_policy='always_valid', max_tool_calls=100, max_turns=100,
+    generation_max_tool_calls=100, generation_max_turns=100, reviewer_attempts=2,
     generation_attempts=1, candidate_repair_attempts=2, failure_policy='continue', recovery_wait_seconds=30.0, static_workers=4, dynamic_workers=4,
     rate_limit_max_attempts=10, rate_limit_wait_seconds=30.0, rate_limit_max_wait_seconds=300.0, network_max_attempts=3, network_retry_delay_seconds=2.0, logging_mode='metadata', semantic_validation_policy='independent_sql')
 
@@ -206,7 +206,7 @@ def upgrade_runner(directory):
         'candidate_repair_attempts':2,'reviewer_403_policy':'retry_same_request',
         'generator_recovery_policy':{'salvage_partial':True,'require_semantic_admission':True,'allow_empty':True},
         'optimizer_recovery_policy':{'candidate':'last_structurally_valid','missing_diagnosis':None},
-        'optimizer_completion_policy':{'max_reminders':2,'max_extra_turns':2,'reserved_tool_calls':3,
+        'optimizer_completion_policy':{'max_reminders':2,'max_extra_turns':2,'total_turn_ceiling':100,'reserved_tool_calls':3,
             'tool_budget':'accepted_actions; denied requests remain in traces'}})
     save(path, history)
     print('Runner upgrade recorded; original manifest and completed evaluations retained.', flush=True)

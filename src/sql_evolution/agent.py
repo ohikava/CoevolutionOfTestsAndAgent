@@ -65,7 +65,7 @@ def task_message(task: dict, data_dir: Path) -> str:
 
 async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http://127.0.0.1:8000",
                      limit: int | None = 5, ids: list[str] | None = None, seed: int = 42,
-                     max_tool_calls: int = 20, max_turns: int = 12,
+                     max_tool_calls: int = 100, max_turns: int = 100,
                      dry_run: bool = False, langfuse: bool = False,
                      output_dir: Path | None = None, agent_version: dict | None = None) -> dict:
     from sql_evolution.artifacts import current_version, validate_version, version_hash
@@ -166,8 +166,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--service-url", default="http://127.0.0.1:8000")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
-    parser.add_argument("--max-tool-calls", type=int, default=20)
-    parser.add_argument("--max-turns", type=int, default=12)
+    parser.add_argument("--max-tool-calls", type=int, default=100)
+    parser.add_argument("--max-turns", type=int, default=100)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--agent-version", type=Path, help="Text-only solver version JSON")
     parser.add_argument("--langfuse", action="store_true")

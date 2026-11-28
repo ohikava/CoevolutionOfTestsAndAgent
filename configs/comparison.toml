@@ -14,10 +14,10 @@ update_policy = "always_valid"
 semantic_validation_policy = "independent_sql"
 reviewer_attempts = 2
 generation_attempts = 1
-max_tool_calls = 20
-max_turns = 12
-generation_max_tool_calls = 40
-generation_max_turns = 20
+max_tool_calls = 100
+max_turns = 100
+generation_max_tool_calls = 100
+generation_max_turns = 100
 logging_mode = "content"
 
 network_max_attempts = 3

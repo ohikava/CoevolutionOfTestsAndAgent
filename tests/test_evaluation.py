@@ -8,6 +8,8 @@ import tempfile
 import unittest
 
 from sql_evolution.evaluation import Evaluator, compare_rows, compare_tables, evaluate_run, read_table
+from sql_evolution.batch import summary
+from sql_evolution.diagnostics import fixture_original_diagnostic, spider_table_diagnostics
 
 
 class EvaluationTests(unittest.TestCase):
@@ -60,6 +62,60 @@ class EvaluationTests(unittest.TestCase):
         (self.gold / 'spider2lite_eval.jsonl').write_text(json.dumps(self.standard))
         result = Evaluator(self.root).evaluate('local001', 'SELECT id FROM items')
         self.assertEqual(result['matched_gold'], 'local001_b.csv')
+        self.assertEqual(result['diagnostics']['spider']['required_rows'], 'match')
+        self.assertEqual(result['diagnostics']['spider']['full_rows'], 'mismatch')
+        self.assertEqual(result['diagnostics']['spider']['alternatives'][1]['full_reason'], 'missing_columns')
+
+    def test_spider_diagnostics_distinguish_marginals_from_complete_rows(self):
+        self.standard['condition_cols'] = [1]
+        self.configure('name,id\na,2\nb,1\nb,2\n')
+        result = Evaluator(self.root).evaluate('local001', 'SELECT id, name FROM items')
+        self.assertEqual(result['score'], 1)
+        diagnostic = result['diagnostics']['spider']
+        self.assertEqual(diagnostic['required_rows'], 'match')
+        self.assertEqual(diagnostic['full_rows'], 'mismatch')
+        self.assertEqual(diagnostic['alternatives'][0]['condition_cols'], [1])
+        self.standard['condition_cols'] = []
+        self.configure('name,id\na,2\nb,1\nb,2\n')
+        result = Evaluator(self.root).evaluate('local001', 'SELECT id, name FROM items')
+        self.assertEqual(result['score'], 1)
+        self.assertEqual(result['diagnostics']['spider']['required_rows'], 'mismatch')
+
+    def test_full_rows_accepts_other_gold_reordered_columns_duplicates_extras_and_tolerance(self):
+        refs = [(Path('a.csv'), [['x', 'y', 'y'], [1, 2, 2]], [1]),
+                (Path('b.csv'), [['a', 'b', 'b'], [1, 2, 2]], [1])]
+        pred = [[2.009, 1.001, 2.0], ['unused'] * 3, ['b', 'a', 'b']]
+        result = spider_table_diagnostics(pred, refs, ignore_order=True)
+        self.assertEqual(result['full_rows'], 'match')
+        self.assertEqual([a['full_rows'] for a in result['alternatives']], ['mismatch', 'match'])
+        self.assertEqual(result['predicted_columns'], 3)
+        self.assertEqual(result['alternatives'][1]['gold_columns'], 2)
+        self.assertEqual(spider_table_diagnostics(pred, refs, ignore_order=False)['full_rows'], 'mismatch')
+
+    def test_diagnostic_reports_resource_limits_without_marking_official_failure(self):
+        ref = [list(range(1000)), list(range(999, -1, -1))]
+        refs = [(Path('a.csv'), ref, [])]
+        self.assertEqual(spider_table_diagnostics(ref, refs, ignore_order=True)['full_rows'], 'inconclusive')
+        refs.append((Path('b.csv'), [[0], [1]], []))
+        self.assertEqual(spider_table_diagnostics(ref, refs, ignore_order=True)['full_rows'], 'inconclusive')
+
+    def test_fixture_original_and_legacy_summary(self):
+        service = Evaluator(self.root).service
+        # These two return the same rows on a fixture containing only id=2.
+        reference = 'SELECT id FROM items WHERE id = 2'
+        self.assertEqual(fixture_original_diagnostic(service, 'demo', 'SELECT id FROM items', reference),
+                         'mismatch')
+        missing = fixture_original_diagnostic(service, 'demo', 'SELECT * FROM missing', reference)
+        self.assertEqual(missing, 'inconclusive')
+        empty = 'SELECT id FROM items WHERE 0'
+        self.assertEqual(fixture_original_diagnostic(service, 'demo', empty, empty), 'both_empty')
+        records = [{'instance_id': 'local1', 'score': 1, 'metric': 'spider2-lite-column-v1'},
+                   {'instance_id': 'syn1', 'score': 1, 'metric': 'synthetic-mutation-fixture-v2',
+                    'diagnostics': {'fixture_original': 'mismatch'}}]
+        value = summary(records, {'local1': {'source': 'original'}, 'syn1': {'source': 'synthetic'}})
+        self.assertEqual(value['accuracy'], 1)
+        self.assertEqual(value['diagnostics']['spider_official_positive_full_rows'], {'unavailable': 1})
+        self.assertEqual(value['diagnostics']['fixture_original'], {'mismatch': 1})
 
     def test_missing_reference_is_an_evaluation_error(self):
         (self.gold / 'exec_result/local001.csv').unlink()

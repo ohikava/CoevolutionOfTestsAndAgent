@@ -1,11 +1,13 @@
 """Resumable mixed-source batch evaluation; references never enter solver inputs."""
 import asyncio
+from collections import Counter
 import json
 import sqlite3
 from pathlib import Path
 from sql_evolution import agent
 from sql_evolution.artifacts import version_hash
 from sql_evolution.datasets import digest, read, save, solver_task, safe_id
+from sql_evolution.diagnostics import fixture_original_diagnostic
 from sql_evolution.evaluation import Evaluator, FIXTURE_METRIC, METRIC, SYNTHETIC_METRIC, compare_rows
 from sql_evolution.progress import log_progress
 
@@ -24,6 +26,16 @@ def summary(records, provenance):
     result['metric'] = 'mixed-source-diagnostic-v1'
     for source in ('original', 'synthetic'):
         result[source] = score([r for r in records if provenance[r['instance_id']]['source'] == source])
+    spider = [r for r in records if r['metric'] == METRIC]
+    def spider_counts(rows, key):
+        return dict(Counter(r.get('diagnostics', {}).get('spider', {}).get(key, 'unavailable') for r in rows))
+    result['diagnostics'] = {
+        'spider_required_rows': spider_counts(spider, 'required_rows'),
+        'spider_full_rows': spider_counts(spider, 'full_rows'),
+        'spider_official_positive_full_rows': spider_counts([r for r in spider if r['score'] == 1], 'full_rows'),
+        'fixture_original': dict(Counter(r.get('diagnostics', {}).get('fixture_original', 'unavailable')
+                                        for r in records if r['metric'] == FIXTURE_METRIC)),
+    }
     return result
 
 
@@ -141,6 +153,8 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
                         record.update(score=int(matched), status='correct' if matched else 'incorrect')
                         if fixture is not None:
                             record['dataset_matches'] = {'fixture': matched}
+                            record['diagnostics'] = {'fixture_original': fixture_original_diagnostic(
+                                evaluator.service, task['db'], sql, reference_store[i]['reference_sql'])}
                     except sqlite3.Error as exc:
                         record.update(status='execution_error', error=str(exc))
                     except (ValueError, OverflowError) as exc:

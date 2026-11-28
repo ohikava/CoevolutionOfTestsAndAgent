@@ -78,7 +78,8 @@ def prepare_fixture(tmp_path):
                 answer = 'done'
             else:
                 answer = json.dumps({'independent_sql':'SELECT x FROM items'} if meta['review_stage'] == 'solve' else
-                                    {'approved':'Question rejected' not in message, 'reason':'Semantic critique'})
+                                    {'approved':'Question rejected' not in message, 'reason':'Semantic critique',
+                                     'defect_type':'question'})
             return dict(status='completed', answer=answer, usage=usage, run_id=meta['execution_id'])
 
         experiment = lambda: Experiment(root, role_runner=fake)
@@ -322,7 +323,8 @@ class GEPAExperimentTests(unittest.TestCase):
         asyncio.run(experiment().run())
         assert sum(m['arm'] == 'gepa' and m['phase'] != 'checkpoint_holdout' for m, _ in calls) == fixed_train_calls
         assert sum(m['role'] == 'generator' for m, _ in calls) == 1
-        assert sum(m['role'] == 'reviewer' for m, _ in calls) == 4
+        # The rejected semantic critique is checked twice, including across resume.
+        assert sum(m['role'] == 'reviewer' for m, _ in calls) == 5
         admission, = (dynamic/'admissions').glob('*/admission.json')
         task, = read(admission)['admitted']
         trajectory = read(dynamic/'trajectory.json')

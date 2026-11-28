@@ -99,7 +99,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             return dict(status='completed',answer='done',usage=usage)
         independent = 'SELECT x FROM items WHERE x >= 3' if self.use_fixture else 'SELECT x FROM items'
         review = ({'independent_sql': independent} if json.loads(message)['stage'] == 'solve' else
-                  {'approved': not self.reject_review, 'reason': 'One row per item'})
+                  {'approved': not self.reject_review, 'reason': 'One row per item', 'defect_type':'question'})
         return dict(status='completed', answer=json.dumps(review), usage=usage)
 
     async def create_run(self, cfg=None):
@@ -194,12 +194,50 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_perfect_initial_score_consumes_full_horizon_without_optimizer(self):
         self.good=True
-        experiment=await self.create_run(self.config(max_iterations=30,checkpoint_iterations=[0,5,10,15,20,25,30]))
+        experiment=await self.create_run(self.config(max_iterations=30,checkpoint_iterations=[0,5,10,15,20,25,30],
+                                                     challenge_solved_train=True))
         report=await experiment.run()
         self.assertFalse(any(c['role'] in ('optimizer','generator') for c in self.calls))
         self.assertTrue(all(r['iterations']==30 and r['unchanged']==30 for r in report['finals']))
         self.assertTrue(all(r['stable_iteration']==0 for r in report['finals']))
         self.assertTrue((self.directory/'split-42/replicate-0/dynamic/checkpoints/30.json').exists())
+
+    async def test_saturated_dynamic_train_can_supply_evidence_in_the_same_round(self):
+        experiment = await self.create_run(self.config(max_iterations=2, checkpoint_iterations=[0,1,2],
+                                                       challenge_solved_train=True))
+        from sql_evolution.tracing import experiment_context
+
+        async def model(role, message, *, run_dir, **kwargs):
+            result = await self.fake(role, message, run_dir=run_dir, **kwargs)
+            meta = experiment_context.get()
+            if role == 'agent' and kwargs['agent_version'] != experiment.base:
+                misses_new_task = meta['phase'] == 'train_extension' and meta['iteration'] == 2
+                result['answer'] = 'SELECT DISTINCT x FROM items' if misses_new_task else 'SELECT x FROM items'
+            if role == 'optimizer' and meta['iteration'] == 2:
+                candidate = read(run_dir/'candidate.json')
+                candidate['prompt'] += '\nUse the evidence from the new synthetic failure.'
+                save(run_dir/'candidate.json', candidate)
+            return result
+
+        experiment.role_runner = model
+        report = await experiment.run()
+        base = self.directory/'split-42/replicate-0'
+        first = read(base/'dynamic/checkpoints/1.json')
+        second = read(base/'dynamic/checkpoints/2.json')
+        self.assertEqual(first['score']['accuracy'], 1)
+        self.assertEqual(second['generation_source_iteration'], 1)
+        self.assertEqual(second['generation_timing'], 'before_optimization')
+        failed_id, = second['newly_failed_synthetic_ids']
+        self.assertEqual(second['optimizer_input_synthetic_failure_ids'], [failed_id])
+        self.assertEqual(second['optimizer_cited_synthetic_failure_ids'], [failed_id])
+        self.assertEqual(second['comparison']['fixed'], [failed_id])
+        self.assertTrue(second['applied_with_synthetic_evidence'])
+        self.assertEqual(second['score']['accuracy'], 1)
+        self.assertEqual([c['iteration'] for c in self.calls if c['role']=='generator'], [1,2])
+        self.assertEqual(read(base/'static/checkpoints/1.json')['generation_status'], 'disabled_by_protocol')
+        finals = {f['arm']: f for f in report['finals']}
+        self.assertEqual(finals['dynamic']['applied_rounds_with_synthetic_evidence'], 1)
+        self.assertEqual(finals['static']['optimizer_rounds'], 1)
 
     async def test_fixture_admission_and_scoring_in_dynamic_train(self):
         self.use_fixture = True
@@ -325,6 +363,16 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result['finals']),8)
         self.assertTrue(all(r['train_size']==4 for r in result['finals']))
         self.assertTrue(all(r['iterations']==1 for r in result['finals']))
+        self.assertEqual(result['manual_rejection_audit'], {'sample_size':1, 'reviewed':0, 'disagreements':0})
+        import csv
+        from sql_evolution.reporting import audit_counts, write_csv
+        audit_path = self.directory/'semantic-rejection-audit.csv'
+        with audit_path.open(newline='') as file:
+            entry, = list(csv.DictReader(file))
+        self.assertEqual(entry['automated_decision'], 'rejected')
+        self.assertTrue((self.directory/entry['candidate_path']).is_file())
+        write_csv(audit_path, [{**entry, 'manual_decision':'approve'}])
+        self.assertEqual(audit_counts(audit_path)['disagreements'], 1)
         first_holdout=next(i for i,c in enumerate(self.calls) if c['phase']=='checkpoint_holdout')
         self.assertFalse(any(c['phase']!='checkpoint_holdout' for c in self.calls[first_holdout:]))
 

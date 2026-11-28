@@ -485,14 +485,43 @@ cases, provenance and saved tool observations, including synthetic failures from
 previous round. `read_tool_result` pages through full saved observations by event ID
 and Unicode character offset; SQL-level truncation cannot be undone.
 
+The classic comparison and smoke profiles enable `challenge_solved_train`. When
+dynamic has solved its current train, it uses the most recent optimizer round
+with real development failures to generate a new batch before the next edit.
+The current solver evaluates the admitted tasks. Any new failures reach the
+optimizer in that round. The same generation budget applies, with at most one
+generation phase per round. A perfect initial train with no failure history
+produces a skipped round. Older or custom profiles that omit the setting keep
+their original skip behavior. Static records `disabled_by_protocol` for generation.
+
+The checkpoint stores the IDs of newly failed synthetic tasks, the synthetic
+failures presented to the optimizer, and the ones it cited. In `finals.csv`,
+`optimizer_rounds` counts logical rounds, `optimizer_calls` includes retries,
+and `applied_rounds_with_synthetic_evidence` counts edits citing at least one
+observed synthetic failure. An evidence citation records what the optimizer
+used to justify an edit. Holdout checkpoints flag repeated version hashes, and
+`paired.csv` includes the accuracy difference at the shared initial version.
+
 Dynamic generation uses only training databases and deduplicates against accumulated
 train and prior generation history. A reviewer first receives the question, database name and schema and submits its own SQL. The runner saves this solution, executes it, then asks for a separate critique with the author's reference and counterexample. Each stage has its own retry limit. The optimizer receives only the source, parent IDs, creation round, agent version and admission status for synthetic tasks. The full review stays in the admission record. Only admitted tasks enter train. Generation/reviewer/tool repair budgets are fixed in the configuration; zero
-admissions do not restart a round forever. Automated semantic review can be wrong:
-inspect a sample of accepted tasks and record manual disagreements before using the
-results in the paper. `semantic-audit.csv` samples 10% of admitted tasks (at least one);
-fill `manual_decision` with `approve`, `reject` or `ambiguous` and add notes. Resume
-recomputes disagreement counts without changing frozen trajectories. Synthetic scores preserve whole rows, NULLs and duplicates;
-benchmark scores retain the Spider column metric. Their mixture is diagnostic only.
+admissions do not restart a round forever. A blind solution that disagrees with
+the reference can receive another blind attempt. The critique receives execution
+evidence and the blind result. It can reconsider an objection within the same
+stage budget. Admission still requires an agreeing blind solution, a stable
+reference and an approving critique.
+
+`semantic-audit.csv` and `semantic-rejection-audit.csv` each sample 10% of their
+respective pools, with at least one row when the pool is nonempty. Enter
+`approve`, `reject` or `ambiguous` for the quality of the candidate in either file.
+Resume refreshes the disagreement counts and preserves manual entries.
+
+Benchmark accuracy uses the official Spider column comparison. Per-task
+diagnostics additionally check whether required columns and all columns can
+be matched as whole rows against any allowed gold CSV. The reports count
+official successes that disagree with all full-row alternatives and identify
+unresolved comparisons. A disagreement can reflect ambiguity in the gold.
+For synthetic tasks assigned a fixture, the solver's score uses that fixture.
+A separate diagnostic checks the same SQL against the reference on the original DB.
 
 Each size directory contains `state.json`, `manifest.json`, `split.json`, immutable dataset and
 agent checkpoints, all role artifacts, `ledger.json`, `comparison.json`,
@@ -506,6 +535,13 @@ produces `stable_iteration=null`. Confidence intervals resample database cluster
 including common databases across overlapping splits/repeats; small cluster counts
 limit precision. Conditional step comparisons include only pairs where both methods
 established stability, while achievement fractions include every planned run.
+
+`retry_cost_by_kind` partitions `retry_cost` into repeated role executions,
+review attempts and generation attempts. `generation_repair_cost` covers
+author repairs, including any repeated executions in this phase. `worker_seconds`
+(also available as `wall_seconds`) sums execution durations. `elapsed_seconds`
+measures the interval from the first execution start to the last finish,
+including gaps. Missing start or duration data leaves this interval unknown.
 
 `--langfuse` validates local credentials and shares a local-spooling SDK client across
 the run. Authentication/connectivity and network delivery are handled by a detached

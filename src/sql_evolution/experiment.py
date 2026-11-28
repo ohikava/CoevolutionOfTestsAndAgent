@@ -57,6 +57,37 @@ def search_seed(split_seed, replicate):
     return int(digest(['gepa-search', split_seed, replicate])[:16], 16)
 
 
+def recovered_optimizer_finish(attempt, candidate, failed_ids):
+    """Read the validated, successful finish for this candidate in the failed Pi invocation."""
+    runtime = attempt / 'pi'
+    try:
+        if load_version(runtime/'candidate.json') != candidate:
+            return None
+        completion = read(runtime/'optimization.json')
+        if not isinstance(completion, dict) or set(completion) != {'diagnosis', 'expected_effect', 'evidence_ids'}:
+            return None
+        for field, limit in [('diagnosis', 12000), ('expected_effect', 6000)]:
+            value = completion[field]
+            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                return None
+        ids = completion['evidence_ids']
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
+                or any(not isinstance(i, str) or i not in failed_ids for i in ids)):
+            return None
+        # The tool writes the completion first and the successful event after saving the candidate.
+        with (runtime/'optimizer-tools.jsonl').open() as stream:
+            for line in stream:
+                event = json.loads(line)
+                if (isinstance(event, dict) and event.get('tool') == 'finish_optimization'
+                        and event.get('isError') is False and event.get('arguments') == completion
+                        and isinstance(event.get('result'), dict) and event['result'].get('status') == 'candidate_ready'):
+                    return {**completion, 'evidence_origin':'recovered_finish_optimization',
+                            'candidate_sha256':version_hash(candidate)}
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 def experiment_splits(tasks, cfg):
     splits = []
     for seed in cfg['split_seeds']:
@@ -86,9 +117,13 @@ def configuration(path):
     is_gepa = supplied.get('arms') == GEPA_ARMS
     defaults = {**DEFAULTS, **GEPA_DEFAULTS, **GEPA_SEARCH, 'failure_policy': 'strict'} if is_gepa else DEFAULTS
     unknown = set(supplied) - {'dataset_percentages', 'data_dir'} - set(defaults)
+    if not is_gepa:
+        unknown.discard('challenge_solved_train')
     if unknown:
         raise ValueError(f'Unknown configuration fields: {sorted(unknown)}')
     cfg = {**defaults, **supplied}
+    if 'challenge_solved_train' in cfg and type(cfg['challenge_solved_train']) is not bool:
+        raise ValueError('challenge_solved_train must be a boolean')
     if 'dataset_percentages' in cfg:
         sizes = cfg['dataset_percentages']
         if (not isinstance(sizes, list) or not sizes
@@ -586,19 +621,25 @@ class Experiment:
                 if all(r.get(k) == meta[k] for k in ('split_seed', 'replicate_id', 'arm'))
                 and r.get('phase') != 'checkpoint_holdout']
 
-    async def review_stage(self, stage, payload, directory, meta, stage_errors, parse):
-        message = json.dumps({**payload, 'stage': stage}, ensure_ascii=False)
+    async def review_stage(self, stage, payload, directory, meta, stage_errors, parse, attempts):
         reason = 'Missing reviewer response'
-        for retry in range(self.cfg['reviewer_attempts']):
-            target = directory/f'{stage}-{retry}'
+        limit = self.cfg['reviewer_attempts']
+        for number in range(1, limit + 1):
+            target = directory/f'{stage}-{number-1}'
+            log = {'review_stage':stage, 'review_attempt':number,
+                   'artifact_path':str(target.relative_to(directory.parent))}
+            attempts.append(log)
+            message = json.dumps({**payload, 'stage': stage}, ensure_ascii=False)
             try:
                 response, _ = await self.execute('reviewer', message, target,
-                    metadata={**meta, 'phase':'semantic_validation', 'review_stage':stage}, langfuse=self.langfuse)
+                    metadata={**meta, 'phase':'semantic_validation', 'review_stage':stage, 'review_attempt':number},
+                    langfuse=self.langfuse)
             except RoleExecutionError as exc:
                 if not self.resilient:
                     raise
                 stage_errors.append(self.phase_failure('reviewer', exc, target/'failure.json'))
                 reason = 'reviewer_failed: ' + str(exc)
+                log.update(status='reviewer_error', error=reason)
                 continue
             try:
                 answer = response.get('answer')
@@ -607,15 +648,32 @@ class Experiment:
                 value = json.loads(answer.strip().removeprefix('```json').removesuffix('```'))
                 if not isinstance(value, dict):
                     raise ValueError('Expected a JSON object')
-                return parse(value)
+                result = parse(value)
             except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
                 reason = str(exc)
+                log.update(status='reviewer_error', error=reason)
+                if stage == 'critique':
+                    payload = {**payload, 'prior_review_error':reason}
+                continue
+            log.update(status='completed', result=result)
+            if stage == 'solve':
+                # A second blind solve receives exactly the same question and schema.
+                agrees = all(result['dataset_matches'].values())
+            else:
+                agrees = result['approved']
+                if not agrees:
+                    payload = {**payload, 'prior_critique':result}
+            if agrees or number == limit:
+                return result
         raise ValueError(reason)
 
     async def review_candidate(self, candidate, context, directory, meta, service, stage_errors, identities=None):
         """A rejection is repair feedback; provider 403s never become content decisions."""
+        from sql_evolution.evaluation import compare_cases, compare_rows
         from sql_evolution.retries import forbidden_error
         key = digest(candidate)
+        candidate_path = f'review-candidates/{key}.json'
+        save(directory/candidate_path, candidate)
         if identities is not None:
             task_id = admission_id(meta['event_id'], candidate)
             if identities.setdefault(task_id, key) != key:
@@ -624,11 +682,13 @@ class Experiment:
         if path.exists():
             cached = read(path)
             transport_403 = cached.get('reason','').startswith('reviewer_failed:') and forbidden_error(RuntimeError(cached.get('reason','')))
-            if not transport_403 and cached.get('review_protocol') == 'blind-sql-v1':
+            if not transport_403 and cached.get('review_protocol') == 'blind-sql-v2':
                 return cached
             save(directory/'review-history'/f'{key}-legacy.json',cached)
-        decision = {'question':candidate.get('question','') if isinstance(candidate,dict) else '',
-                    'status':'rejected', 'review_protocol':'blind-sql-v1'}
+        question = candidate.get('question') if isinstance(candidate, dict) else None
+        decision = {'question':question if isinstance(question, str) else '',
+                    'status':'rejected', 'review_protocol':'blind-sql-v2', 'candidate_sha256':key,
+                    'candidate_path':candidate_path, 'review_attempts':[]}
         try:
             validation_context = {**context, 'count': 1}
             if identities is not None:
@@ -639,32 +699,82 @@ class Experiment:
             decision['stages'] = ['execution_checked']
             fixture = candidate.get('fixture')
             schema = service.schema(candidate['db'])
-            review_dir = directory/f'reviewer-{key}'
+            review_dir = directory/f'reviewer-v2-{key}'
+            reference = [checked['reference_execution']]
+            counterexample = [checked['counterexample_execution']]
+            if fixture is not None:
+                reference.append(checked['fixture_reference_execution'])
+                counterexample.append(checked['fixture_counterexample_execution'])
+            datasets = ['original'] if fixture is None else ['original', 'fixture']
+
+            def preview(result):
+                # The comparisons use every returned row. Limit model input separately.
+                return {'row_count':result['row_count'], 'rows_preview':[
+                    [str(cell)[:160] if isinstance(cell, (str, dict)) else cell for cell in row[:6]]
+                    for row in result['rows'][:3]]}
+
+            evidence = {
+                name: {'reference':preview(ref), 'counterexample':preview(wrong),
+                       'counterexample_matches_reference':compare_rows(wrong, ref)}
+                for name, ref, wrong in zip(datasets, reference, counterexample, strict=True)
+            }
+            if 'range_coverage' in checked:
+                evidence['fixture']['range_coverage'] = checked['range_coverage']
+            decision['execution_evidence'] = evidence
 
             def solve(value):
                 sql = value.get('independent_sql')
                 if not isinstance(sql, str) or not sql.strip():
                     raise ValueError('Expected nonempty independent_sql')
-                return sql, service.query_cases(candidate['db'], sql, fixture)
+                results = service.query_cases(candidate['db'], sql, fixture)
+                return {'independent_sql':sql,
+                        'dataset_matches':dict(zip(datasets, compare_cases(results, reference), strict=True))}
 
             def critique(value):
-                if type(value.get('approved')) is not bool or not isinstance(value.get('reason'), str):
-                    raise ValueError('Expected approved and reason')
-                return {'approved': value['approved'], 'reason': value['reason']}
+                if (type(value.get('approved')) is not bool or not isinstance(value.get('reason'), str)
+                        or not value['reason'].strip()):
+                    raise ValueError('Expected approved and a nonempty reason')
+                result = {'approved':value['approved'], 'reason':value['reason']}
+                if result['approved'] and conflicting_solutions:
+                    resolution = value.get('disagreement_resolution')
+                    if not isinstance(resolution, str) or not resolution.strip():
+                        raise ValueError('Explain which interpretation resolves the conflicting blind solutions '
+                                         'in disagreement_resolution before approving.')
+                    result['disagreement_resolution'] = resolution
+                if not result['approved']:
+                    defect = value.get('defect_type')
+                    if defect == 'execution_failure':
+                        raise ValueError('Both supplied queries executed in SQLite on every review dataset. '
+                                         'Reconsider the claimed execution failure using execution_evidence.')
+                    if defect == 'counterexample_result_differs':
+                        raise ValueError('A different counterexample result is required. Assess whether its '
+                                         'specific mutation represents a plausible error on this question.')
+                    if defect not in ('question', 'reference_semantics', 'counterexample_semantics',
+                                      'fixture', 'output_contract'):
+                        raise ValueError('Identify the specific semantic defect in the supplied task.')
+                    result['defect_type'] = defect
+                return result
 
-            independent_sql, independent = await self.review_stage('solve', {
+            independent = await self.review_stage('solve', {
                 'question': candidate['question'], 'db': candidate['db'], 'schema': schema,
-            }, review_dir, meta, stage_errors, solve)
-            review = await self.review_stage('critique', {**candidate, 'schema':schema},
-                                            review_dir, meta, stage_errors, critique)
-            review['independent_sql'] = independent_sql
-            from sql_evolution.evaluation import compare_cases
-            reference = [checked['reference_execution']]
-            if fixture is not None:
-                reference.append(checked['fixture_reference_execution'])
-            matches = all(compare_cases(independent, reference))
+            }, review_dir, meta, stage_errors, solve, decision['review_attempts'])
             replayed = service.query_cases(candidate['db'], candidate['reference_sql'], fixture)
-            stable = all(compare_cases(replayed, reference))
+            replay_matches = compare_cases(replayed, reference)
+            stable = all(replay_matches)
+            decision['reference_execution_stable'] = stable
+            for name, replay in zip(datasets, replay_matches, strict=True):
+                evidence[name]['reference_replay_matches'] = replay
+            for name, matched in independent['dataset_matches'].items():
+                evidence[name]['independent_matches_reference'] = matched
+            matches = all(independent['dataset_matches'].values())
+            decision['independent_result_matches_reference'] = matches
+            solutions = [attempt['result'] for attempt in decision['review_attempts'] if attempt['status'] == 'completed']
+            conflicting_solutions = matches and any(not all(s['dataset_matches'].values()) for s in solutions)
+            critique_payload = {**candidate, 'schema':schema, 'execution_evidence':evidence,
+                                'blind_solutions':solutions}
+            review = await self.review_stage('critique', critique_payload, review_dir, meta, stage_errors,
+                                             critique, decision['review_attempts'])
+            review = {**review, 'independent_sql':independent['independent_sql']}
             codes = [] if review['approved'] else ['reviewer_rejected']
             if not matches:
                 codes.append('independent_sql_result_mismatch')
@@ -679,7 +789,10 @@ class Experiment:
         except (ValueError,KeyError,TypeError,sqlite3.Error) as exc:
             if identities is not None and isinstance(exc, DatabaseChangedError):
                 raise
-            decision['reason'] = str(exc)
+            attempts = decision['review_attempts']
+            reviewer_error = attempts and attempts[-1].get('status') == 'reviewer_error'
+            code = 'reviewer_error' if reviewer_error else 'candidate_validation_error'
+            decision.update(reason=str(exc), rejection_codes=[code])
         save(path,decision)
         return decision
 
@@ -690,7 +803,7 @@ class Experiment:
         own_questions = set()
         history = []
         for attempt in range(self.cfg.get('candidate_repair_attempts',2)):
-            if decision['status'] == 'admitted':
+            if decision['status'] == 'admitted' or 'reviewer_error' in decision.get('rejection_codes', ()):
                 break
             repair_dir = directory/'repairs'/origin/f'{attempt+1}'
             result_path = repair_dir/'repair-result.json'
@@ -699,19 +812,22 @@ class Experiment:
                 candidate,decision = saved['candidate'],saved['decision']
                 history.append(saved['summary'])
                 continue
-            question = candidate.get('question','') if isinstance(candidate,dict) else ''
+            question = decision.get('question')
+            question = question if isinstance(question,str) else ''
             own_key = question_key(question)
             own_questions.add(own_key)
             existing = [q for q in context['existing_questions']
                         if question_key(q) not in own_questions or question_key(q) in fixed_questions]
-            rejection = {k: decision[k] for k in ('question','status','reason','rejection_codes',
+            rejection = {k: decision[k] for k in ('question','status','reason','rejection_codes','execution_evidence',
                          'independent_result_matches_reference','reference_execution_stable') if k in decision}
             if 'review' in decision:
-                rejection['review'] = {k: decision['review'][k] for k in ('approved','reason')}
+                rejection['review'] = {k: decision['review'][k] for k in ('approved','reason','defect_type')
+                                       if k in decision['review']}
             feedback = {'rejected_candidate':candidate,'rejection':rejection,'repair_attempt':attempt+1,
                 'instruction':'Correct the concrete defects in the question, reference SQL, counterexample, fixture, or range check. '
                     'Preserve the intended skill and allowed parent database. You may retain the question text '
-                    'if only SQL is wrong. Address inconsistent reviewer feedback explicitly; admission still '
+                    'if only SQL is wrong. An independent-result mismatch leaves the correct interpretation '
+                    'unresolved. Check the question and SQL against the data before changing them. Admission still '
                     'requires a new independent review. Submit exactly one corrected case with add_case and finish_generation.'}
             feedback['allowed_parent_failures'] = [{'instance_id':c['instance_id'],'db':c['db']}
                 for c in context['cases'] if c['evaluation']['score']==0]
@@ -753,27 +869,33 @@ class Experiment:
                 if identities is not None and isinstance(exc, (DatabaseChangedError, OSError)):
                     raise
                 new_candidate = candidate
-                new_decision = {'question':question,'status':'rejected','reason':str(exc)}
+                new_decision = {'question':question,'status':'rejected','reason':str(exc),
+                                'rejection_codes':['repair_error']}
             entry = {'attempt':attempt+1,'before_sha256':digest(candidate),'after_sha256':digest(new_candidate),
                      'reason_before':decision.get('reason'),'status':new_decision['status'],
-                     'reason_after':new_decision.get('reason'),'artifact_path':str(repair_dir)}
+                     'reason_after':new_decision.get('reason'),'artifact_path':str(repair_dir),
+                     'before_codes':decision.get('rejection_codes',[]),'after_codes':new_decision.get('rejection_codes',[]),
+                     'before_candidate_path':f'review-candidates/{digest(candidate)}.json',
+                     'after_candidate_path':f'review-candidates/{digest(new_candidate)}.json'}
             candidate,decision = new_candidate,new_decision
             save(result_path,{'candidate':candidate,'decision':decision,'summary':entry})
             history.append(entry)
         return candidate,decision,history
 
-    async def generation(self, context, version, directory, meta, dataset, iteration, *, accepted=None, reserved_ids=()):
+    async def generation(self, context, version, directory, meta, dataset, iteration, *, accepted=None, reserved_ids=(),
+                         source_round=None):
         finished = directory/'admission.json'
         if finished.exists():
             return read(finished)
         service = DatabaseService(self.data_dir)
+        source_round = source_round or directory.parent
         context = {**context, 'candidate':version,
-            'optimization': accepted['optimization'] if accepted else read(directory.parent/'optimization.json'),
+            'optimization': accepted['optimization'] if accepted else read(source_round/'optimization.json'),
             'url':self.url, 'count':self.cfg['generated_per_iteration'], 'allow_partial': True,
             'max_tool_calls':self.cfg['generation_max_tool_calls'], 'max_turns':self.cfg['generation_max_turns'],
             'databases': sorted({t['db'] for t in dataset['tasks']}),
             'existing_questions':[t['question'] for t in dataset['tasks']],
-            'changes':accepted['diff'] if accepted else (directory.parent/'changes.diff').read_text()}
+            'changes':accepted['diff'] if accepted else (source_round/'changes.diff').read_text()}
         history_path = directory.parent.parent/'generation-history.json'
         history = list(accepted['history']) if accepted else read(history_path) if history_path.exists() else []
         if accepted:
@@ -823,7 +945,8 @@ class Experiment:
             else:
                 try:
                     _, target = await self.execute('generator', 'Generate development cases from this context.\n'+json.dumps({k:v for k,v in context.items() if k not in ('cases','version','candidate')}, ensure_ascii=False),
-                        attempt_dir, metadata={**meta,'phase':'generation'}, generator_context=context, langfuse=self.langfuse)
+                        attempt_dir, metadata={**meta,'phase':'generation','generation_attempt':attempt+1},
+                        generator_context=context, langfuse=self.langfuse)
                     outcome = {'status':'completed','artifact_path':str(target)}
                 except RoleExecutionError as exc:
                     if not self.resilient:
@@ -853,7 +976,9 @@ class Experiment:
                 if not isinstance(question, str):
                     question = ''
                 if question_key(question) in seen:
-                    decision = {'question':question,'status':'rejected','reason':'duplicate_accumulated_train_or_generation'}
+                    save(directory/'review-candidates'/f'{original_key}.json',candidate)
+                    decision = {'question':question,'status':'rejected','reason':'duplicate_accumulated_train_or_generation',
+                                'rejection_codes':['duplicate_question']}
                 else:
                     decision = await self.review_candidate(candidate,context,directory,meta,service,stage_errors,identities)
                 fixed_questions = {question_key(t['question']) for t in dataset['tasks']}
@@ -876,7 +1001,9 @@ class Experiment:
                         'created_iteration':iteration,'agent_version':version_hash(version),'review_status':'admitted',
                         'review':decision}})
                 else:
-                    rejected.append(decision)
+                    candidate_path = f'review-candidates/{key}.json'
+                    save(directory/candidate_path,candidate)
+                    rejected.append({**decision, 'candidate_sha256':key, 'candidate_path':candidate_path})
                 if isinstance(candidate,dict) and isinstance(candidate.get('question'),str):
                     context['existing_questions'].append(candidate['question'])
                     if accepted:
@@ -901,6 +1028,15 @@ class Experiment:
             save(history_path, history)
         return value
 
+    async def extend_train(self, dataset, version, batch, records, admitted, directory, meta):
+        tasks = dataset['tasks'] + [a['task'] for a in admitted]
+        references = {**dataset['references'], **{a['task']['instance_id']: a['reference'] for a in admitted}}
+        provenance = {**dataset['provenance'], **{a['task']['instance_id']: a['provenance'] for a in admitted}}
+        extended = snapshot(tasks, references, provenance)
+        cached = {r['instance_id']: batch/r['instance_id'] for r in records}
+        records, score = await self.batch(extended, version, directory, {**meta, 'phase':'train_extension'}, cached)
+        return extended, directory, records, score
+
     async def train(self, split, replicate, arm):
         key = f"{split['seed']}:{replicate}:{arm}"
         root = self.root/f"split-{split['seed']}"/f'replicate-{replicate}'/arm
@@ -923,6 +1059,7 @@ class Experiment:
                 save(cp_path, checkpoint)
                 self.publish_ledger()
             optimizer_calls = applied = unchanged = 0
+            last_optimizer_iteration = None
             for iteration in range(1,self.cfg['max_iterations']+1):
                 path = root/'checkpoints'/f'{iteration}.json'
                 if path.exists():
@@ -931,17 +1068,37 @@ class Experiment:
                     score = checkpoint['score']
                     records = [json.loads(x) for x in (batch/'evaluation.jsonl').read_text().splitlines()]
                     optimizer_calls, applied, unchanged = (checkpoint[k] for k in ('optimizer_calls','applied','unchanged'))
+                    if (root/f'iteration-{iteration}'/'optimization.json').is_file():
+                        last_optimizer_iteration = iteration
                     continue
                 directory = root/f'iteration-{iteration}'
                 directory.mkdir(exist_ok=True)
+                status, reason = 'unchanged', 'no_failures'
+                generation_source_iteration = None
+                generation_timing = None
+                admission = {'admitted':[], 'rejected':[], 'generated':0, 'stage_errors':[],
+                             'status':'disabled_by_protocol' if arm == 'static' else 'skipped_no_failures'}
+                optimizer_outcome = {'status':'skipped_no_failures'}
+                round_meta = {**meta, 'iteration':iteration, 'dataset_version':dataset['sha256'],
+                              'agent_version':version_hash(version)}
+                if (arm == 'dynamic' and self.cfg.get('challenge_solved_train', False)
+                        and last_optimizer_iteration is not None and score['correct'] == score['total']):
+                    source = root/f'iteration-{last_optimizer_iteration}'
+                    generation_source_iteration = last_optimizer_iteration
+                    generation_timing = 'before_optimization'
+                    context = {**read(source/'context.json'), 'solved_train': True}
+                    admission = await self.generation(context, version, directory/'generation', round_meta,
+                                                      dataset, iteration, source_round=source)
+                    if admission['admitted']:
+                        dataset, batch, records, score = await self.extend_train(
+                            dataset, version, batch, records, admission['admitted'], directory/'extended-train', round_meta)
                 before = records
                 failures = [r for r in before if r['score']==0]
-                status, reason = 'unchanged', 'no_failures'
-                admission = {'admitted':[], 'rejected':[], 'generated':0,'status':'skipped_no_failures','stage_errors':[]}
-                optimizer_outcome = {'status':'skipped_no_failures'}
+                synthetic_failures = {r['instance_id'] for r in failures if r['instance_id'] in dataset['references']}
+                cited_failures = set()
                 if failures:
                     context = build_context(batch)
-                    meta = {**meta, 'dataset_version':dataset['sha256'], 'agent_version':version_hash(version)}
+                    round_meta['dataset_version'] = dataset['sha256']
                     save(directory/'context.json', context)
                     optimizer_outcome_path = directory/'optimizer-outcome.json'
                     if optimizer_outcome_path.exists():
@@ -951,7 +1108,7 @@ class Experiment:
                     else:
                         try:
                             _, target = await self.execute('optimizer', 'Improve this solver; read cases as needed.\n'+json.dumps({'version':version,'cases':[{k:c[k] for k in ('instance_id','evaluation','provenance')} for c in context['cases']]}),
-                                directory/'optimizer', metadata={**meta,'iteration':iteration,'phase':'optimization'}, optimizer_context=context, langfuse=self.langfuse)
+                                directory/'optimizer', metadata={**round_meta,'phase':'optimization'}, optimizer_context=context, langfuse=self.langfuse)
                             candidate = load_version(target/'candidate.json')
                             optimization = read(target/'optimization.json')
                             optimizer_outcome = {'status':'completed'}
@@ -970,6 +1127,11 @@ class Experiment:
                                 'evidence_ids':[r['instance_id'] for r in failures],
                                 'evidence_origin':'harness_train_failure_ids; no model diagnosis available',
                                 'completion_status':optimizer_outcome['status'], 'error':str(exc)}
+                            if optimizer_outcome['status'] == 'partial_recovered':
+                                finished = recovered_optimizer_finish(exc.directory, candidate,
+                                                                      {r['instance_id'] for r in failures})
+                                if finished is not None:
+                                    optimization = finished
                         optimizer_outcome.update(candidate=candidate,optimization=optimization)
                         optimizer_outcome['creation_cost'] = totals([
                             r for r in self.training_records(meta)
@@ -977,26 +1139,36 @@ class Experiment:
                         ])
                         save(optimizer_outcome_path,optimizer_outcome)
                     save(directory/'optimization.json', optimization)
+                    last_optimizer_iteration = iteration
+                    recovered_finish = (optimizer_outcome['status'] == 'partial_recovered'
+                                        and candidate != version
+                                        and optimization.get('evidence_origin') == 'recovered_finish_optimization'
+                                        and optimization.get('candidate_sha256') == version_hash(candidate))
+                    if optimizer_outcome['status'] == 'completed' or recovered_finish:
+                        cited_failures = synthetic_failures.intersection(optimization.get('evidence_ids', []))
                     (directory/'changes.diff').write_text(''.join(difflib.unified_diff(json.dumps(version,indent=2).splitlines(True),json.dumps(candidate,indent=2).splitlines(True))))
                     if candidate != version:
                         status = 'applied'
                         version = candidate
                         batch = directory/'validation'
-                        records, score = await self.batch(dataset, version, batch, {**meta,'iteration':iteration,'phase':'candidate_validation'})
+                        records, score = await self.batch(dataset, version, batch, {**round_meta,'phase':'candidate_validation'})
                     reason = None if optimizer_outcome['status']=='completed' else optimizer_outcome['status']
-                    if arm == 'dynamic':
-                        admission = await self.generation(context,version,directory/'generation', {**meta,'iteration':iteration,'agent_version':version_hash(version)},dataset,iteration)
+                    if arm == 'dynamic' and generation_timing is None:
+                        generation_source_iteration = iteration
+                        generation_timing = 'after_optimization'
+                        admission = await self.generation(context, version, directory/'generation',
+                            {**round_meta, 'agent_version':version_hash(version)}, dataset, iteration)
                 comparison = compare_evaluations(before, records)
                 old_accuracy = sum(r['score'] for r in before)/len(before)
                 same_accuracy = sum(r['score'] for r in records)/len(records)
-                if admission['admitted']:
-                    tasks = dataset['tasks']+[a['task'] for a in admission['admitted']]
-                    references = {**dataset['references'], **{a['task']['instance_id']:a['reference'] for a in admission['admitted']}}
-                    provenance = {**dataset['provenance'], **{a['task']['instance_id']:a['provenance'] for a in admission['admitted']}}
-                    dataset = snapshot(tasks,references,provenance)
-                    cached = {r['instance_id']:batch/r['instance_id'] for r in records}
-                    batch = directory/'extended-train'
-                    records, score = await self.batch(dataset, version, batch, {**meta,'iteration':iteration,'phase':'train_extension'},cached)
+                if admission['admitted'] and generation_timing == 'after_optimization':
+                    dataset, batch, records, score = await self.extend_train(
+                        dataset, version, batch, records, admission['admitted'], directory/'extended-train', round_meta)
+                # Measure first exposure with the pre-edit answer when generation preceded optimization.
+                extension_records = before if generation_timing == 'before_optimization' else records
+                admitted_ids = {a['task']['instance_id'] for a in admission['admitted']}
+                new_failures = sorted(r['instance_id'] for r in extension_records
+                                      if r['instance_id'] in admitted_ids and r['score'] == 0)
                 persist_snapshot(self.root/'datasets', dataset)
                 training = self.training_records(meta)
                 optimizer_calls = sum(r['role'] == 'optimizer' for r in training)
@@ -1005,6 +1177,10 @@ class Experiment:
                 checkpoint = dict(iteration=iteration, version=version, agent_hash=version_hash(version), dataset=dataset,
                     batch=str(batch), score=score, update_status=status, reason=reason,
                     comparison=comparison, delta_accuracy=same_accuracy-old_accuracy,
+                    generation_source_iteration=generation_source_iteration, generation_timing=generation_timing,
+                    newly_failed_synthetic_ids=new_failures, optimizer_input_synthetic_failure_ids=sorted(synthetic_failures),
+                    optimizer_cited_synthetic_failure_ids=sorted(cited_failures),
+                    applied_with_synthetic_evidence=(status == 'applied' and bool(cited_failures)),
                     optimizer_status=optimizer_outcome['status'], generation_status=admission.get('status','completed'),
                     phase_failures=[{k:v for k,v in optimizer_outcome.items() if k not in ('candidate','optimization')}]
                         if optimizer_outcome.get('error') else [],
@@ -1233,13 +1409,16 @@ def size_result(child, percent, cfg):
     splits = read(child/'split.json')
     row = dict(dataset_percent=percent, report=str((child/report_name).relative_to(child.parent)),
                initial_train_sizes={s['seed']: len(s['train_initial' if gepa else 'train']) for s in splits})
-    if 'manual_semantic_audit' in result:
-        from sql_evolution.reporting import audit_counts
-        counts = {**result['manual_semantic_audit'], **audit_counts(child/'semantic-audit.csv')}
-        if counts != result['manual_semantic_audit']:
-            result['manual_semantic_audit'] = counts
-            save(child/report_name, result)
-        row['manual_semantic_audit'] = counts
+    from sql_evolution.reporting import audit_counts
+    changed = False
+    for field, filename in (('manual_semantic_audit', 'semantic-audit.csv'),
+                            ('manual_rejection_audit', 'semantic-rejection-audit.csv')):
+        if field in result:
+            counts = {**result[field], **audit_counts(child/filename)}
+            changed |= counts != result[field]
+            result[field] = row[field] = counts
+    if changed:
+        save(child/report_name, result)
     if gepa:
         row.update({k: result[k] for k in ('primary_pairs_complete',
                    'primary_delta_accuracy', 'stability_rates') if k in result})

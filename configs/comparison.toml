@@ -11,6 +11,7 @@ holdout_target_accuracy = 0.80
 target_operator = ">="
 min_stable_checkpoints = 3
 generated_per_iteration = 3
+challenge_solved_train = true
 update_policy = "always_valid"
 semantic_validation_policy = "independent_sql"
 reviewer_attempts = 2

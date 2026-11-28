@@ -3,5 +3,6 @@ replicates = 1
 max_iterations = 2
 checkpoint_iterations = [0, 1, 2]
 generated_per_iteration = 1
+challenge_solved_train = true
 min_stable_checkpoints = 3
 logging_mode = "content"

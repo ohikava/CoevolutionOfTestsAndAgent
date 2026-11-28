@@ -91,6 +91,51 @@ class ResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('harness',optimization['evidence_origin'])
         self.assertTrue(cp['score']['valid'])
 
+    async def test_failed_rpc_recovers_citations_only_for_the_same_finished_edit(self):
+        experiment = await self.experiment(max_iterations=4, checkpoint_iterations=[0,1,2,3,4])
+        arm = self.directory/'split-42/replicate-0/dynamic'
+
+        async def model(role, message, *, run_dir, **kwargs):
+            result = await self.fake(role, message, run_dir=run_dir, **kwargs)
+            iteration = experiment_context.get()['iteration']
+            if role != 'optimizer' or iteration == 1:
+                return result
+            # The fixture's optimizer leaves its parent unchanged after the first round.
+            if iteration != 3:
+                candidate = read(run_dir/'candidate.json')
+                candidate['prompt'] += f'\nEdit {iteration}'
+                save(run_dir/'candidate.json', candidate)
+            context = kwargs['optimizer_context']
+            cited = next(c['instance_id'] for c in context['cases']
+                         if c['provenance']['source'] == 'synthetic' and c['evaluation']['score'] == 0)
+            completion = dict(diagnosis='Fix the observed synthetic failure.', expected_effect='Preserve duplicates.',
+                              evidence_ids=[cited])
+            save(run_dir/'optimization.json', completion)
+            # In round 4 the saved JSON and successful tool invocation disagree.
+            args = {**completion, 'diagnosis':'A different diagnosis.'} if iteration == 4 else completion
+            event = {'tool':'finish_optimization', 'arguments':args, 'isError':False,
+                     'result':{'status':'candidate_ready'}}
+            (run_dir/'optimizer-tools.jsonl').write_text(json.dumps(event) + '\n')
+            raise RuntimeError('Pi run aborted after finishing')
+
+        experiment.role_runner = model
+        experiment.url = 'http://127.0.0.1:8000'
+        await experiment.train(read(self.directory/'split.json')[0], 0, 'dynamic')
+        first_synthetic, = read(arm/'checkpoints/1.json')['dataset']['references']
+        cp = read(arm/'checkpoints/2.json')
+        saved = read(arm/'iteration-2/optimization.json')
+        self.assertEqual(cp['optimizer_status'], 'partial_recovered')
+        self.assertEqual(saved['evidence_origin'], 'recovered_finish_optimization')
+        self.assertEqual(saved['evidence_ids'], [first_synthetic])
+        self.assertEqual(cp['optimizer_cited_synthetic_failure_ids'], [first_synthetic])
+        self.assertTrue(cp['applied_with_synthetic_evidence'])
+        for iteration, status in [(3, 'failed_unchanged'), (4, 'partial_recovered')]:
+            cp = read(arm/f'checkpoints/{iteration}.json')
+            self.assertEqual(cp['optimizer_status'], status)
+            self.assertFalse(cp['applied_with_synthetic_evidence'])
+            self.assertEqual(cp['optimizer_cited_synthetic_failure_ids'], [])
+            self.assertIn('harness', read(arm/f'iteration-{iteration}/optimization.json')['evidence_origin'])
+
     async def test_reviewer_failures_reject_candidates_and_continue(self):
         experiment = await self.experiment()
         async def model(role,message,**kwargs):

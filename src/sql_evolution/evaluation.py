@@ -16,6 +16,7 @@ import re
 import sqlite3
 import time
 
+from sql_evolution.diagnostics import spider_table_diagnostics, spider_value_equal
 from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA
 
 METRIC = "spider2-lite-column-v1"
@@ -83,8 +84,7 @@ def compare_tables(pred: list[list], gold: list[list], condition_cols=None,
         if ignore_order:
             key = lambda v: (v is None, str(v), isinstance(v, (int, float)))
             left, right = sorted(left, key=key), sorted(right, key=key)
-        return all(math.isclose(a, b, abs_tol=1e-2) if isinstance(a, (int, float))
-                   and isinstance(b, (int, float)) else a == b for a, b in zip(left, right))
+        return all(spider_value_equal(a, b) for a, b in zip(left, right))
 
     selected = [gold[i] for i in condition_cols] if condition_cols else gold
     return all(any(matches(column, candidate) for candidate in pred) for column in selected)
@@ -216,8 +216,10 @@ class Evaluator:
             return dict(result, status="evaluation_error", error=str(exc))
         except (sqlite3.Error, ValueError, TimeoutError) as exc:
             return dict(result, status="execution_error", score=0, error=str(exc))
+        ignore_order = standard.get("ignore_order", False)
+        result['diagnostics'] = {'spider': spider_table_diagnostics(pred, references, ignore_order)}
         for path, gold, cols in references:
-            if compare_tables(pred, gold, cols, standard.get("ignore_order", False)):
+            if compare_tables(pred, gold, cols, ignore_order):
                 return dict(result, status="correct", score=1, row_count=row_count,
                             matched_gold=path.name)
         return dict(result, status="incorrect", score=0, row_count=row_count,

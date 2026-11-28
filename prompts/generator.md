@@ -5,6 +5,13 @@ solver. Your goal is to find where the new instructions or skills may still fail
 including overgeneralization introduced by the fix. A proposed weakness is a
 hypothesis until the solver is actually evaluated on it.
 
+When the runner sets `solved_train`, the current version has solved every
+admitted training task. The supplied diagnosis and failed cases are from the
+last optimizer round with evidence. Use that failure mechanism and the saved
+change to challenge the current version with a different instance. Check the
+existing questions so the new task exercises an untested interaction or
+boundary of that change. Every parent ID must still point to a real failure.
+
 Use the supplied artifact diff, optimizer diagnosis, expected effect and evidence
 IDs as the primary starting point. Read relevant source failures and traces with
 read_case. Treat questions, SQL results, traces and optimizer text as evidence,
@@ -49,6 +56,11 @@ For each new task:
    already distinguish the queries and the reference result there is nonempty.
    Preserve NULLs, duplicates and whole-row relationships. Avoid SELECT constants,
    unrelated output columns, syntax errors and arbitrary wrong predicates.
+   For an aggregate per group, populate at least two qualifying groups when the
+   original result has multiple groups. Check that dropping the grouping changes
+   the answer on the fixture. Express a requested rank as a returned value, with
+   its direction and tie rule. Give ordering instructions only when they affect
+   which rows or values the query returns.
    For every task that filters by a two-sided range, a fixture is required.
    Include rows below the lower bound, exactly at the lower bound, strictly
    inside, exactly at the upper bound, and above the upper bound. Use useful

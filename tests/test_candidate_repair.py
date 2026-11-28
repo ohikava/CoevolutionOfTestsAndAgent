@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import test_experiment as protocol
-from sql_evolution.datasets import read, save
+from sql_evolution.datasets import digest, read, save
 from sql_evolution.experiment import Experiment
 from sql_evolution.tracing import experiment_context
 
@@ -78,6 +78,118 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
         await experiment.train(read(self.directory/'split.json')[0], 0, 'dynamic')
         self.assertEqual(requests, ['solve','solve','critique','critique'])
         self.assertEqual(len(self.admission()['admitted']), 1)
+        self.assertEqual([(c['review_stage'], c['review_attempt']) for c in self.calls if c['role']=='reviewer'],
+                         [('solve', 1), ('solve', 2), ('critique', 1), ('critique', 2)])
+
+    async def test_critique_reconsiders_wrong_objection_using_execution_evidence(self):
+        experiment = await self.setup_experiment()
+        async def model(role, message, **kwargs):
+            result = await self.fake(role, message, **kwargs)
+            if role == 'reviewer':
+                payload = json.loads(message)
+                if payload['stage'] == 'solve':
+                    self.assertEqual(set(payload), {'stage', 'schema', 'db', 'question'})
+                else:
+                    evidence = payload['execution_evidence']['original']
+                    self.assertTrue(evidence['independent_matches_reference'])
+                    self.assertFalse(evidence['counterexample_matches_reference'])
+                    self.assertTrue(evidence['reference_replay_matches'])
+                    if experiment_context.get()['review_attempt'] == 1:
+                        result['answer'] = json.dumps({'approved':False, 'defect_type':'counterexample_result_differs',
+                            'reason':'The deliberately deduplicated counterexample gives the wrong answer.'})
+                    else:
+                        self.assertIn('different counterexample result is required', payload['prior_review_error'])
+            return result
+        experiment.role_runner = model
+        await self.run_quietly(experiment)
+        decision = self.admission()['admitted'][0]['provenance']['review']
+        self.assertEqual([a['review_attempt'] for a in decision['review_attempts']], [1,1,2])
+        self.assertFalse(decision['repair_history'])
+
+    async def test_exhausted_invalid_reviewer_sql_is_auditable_without_author_repair(self):
+        experiment = await self.setup_experiment()
+        async def model(role, message, **kwargs):
+            result = await self.fake(role, message, **kwargs)
+            if role == 'reviewer':
+                self.assertEqual(json.loads(message)['stage'], 'solve')
+                result['answer'] = json.dumps({'independent_sql':'SELECT nonexistent FROM items'})
+            return result
+        experiment.role_runner = model
+        await self.run_quietly(experiment)
+        admission = self.admission()
+        rejected, = admission['rejected']
+        self.assertFalse(admission['admitted'])
+        self.assertEqual(rejected['rejection_codes'], ['reviewer_error'])
+        self.assertFalse(rejected['repair_history'])
+        self.assertEqual([a['status'] for a in rejected['review_attempts']], ['reviewer_error']*2)
+        generation = self.directory/'split-42/replicate-0/dynamic/iteration-1/generation'
+        self.assertEqual(digest(read(generation/rejected['candidate_path'])), rejected['candidate_sha256'])
+        self.assertTrue(all((generation/a['artifact_path']).is_dir() for a in rejected['review_attempts']))
+
+    async def test_repeated_unavailable_round_claim_is_a_reviewer_error(self):
+        experiment = await self.setup_experiment()
+        async def model(role, message, **kwargs):
+            result = await self.fake(role, message, **kwargs)
+            if role == 'generator':
+                path = kwargs['run_dir']/'candidates.json'
+                candidate, = read(path)
+                candidate['reference_sql'] = 'SELECT ROUND(x, 0) FROM items'
+                save(path, [candidate])
+            if role == 'reviewer' and json.loads(message)['stage'] == 'critique':
+                result['answer'] = json.dumps({'approved':False, 'defect_type':'execution_failure',
+                                               'reason':'SQLite has no ROUND function.'})
+            return result
+        experiment.role_runner = model
+        await self.run_quietly(experiment)
+        rejected, = self.admission()['rejected']
+        self.assertEqual(rejected['rejection_codes'], ['reviewer_error'])
+        self.assertTrue(rejected['independent_result_matches_reference'])
+        self.assertTrue(rejected['execution_evidence']['original']['reference_replay_matches'])
+        self.assertFalse(rejected['repair_history'])
+
+    async def test_repeated_blind_disagreement_on_fixture_blocks_admission(self):
+        self.use_fixture = True
+        experiment = await self.create_run(self.config(max_iterations=1, checkpoint_iterations=[0,1],
+                                                       candidate_repair_attempts=0))
+        async def model(role, message, **kwargs):
+            result = await self.fake(role, message, **kwargs)
+            if role == 'reviewer' and json.loads(message)['stage'] == 'solve':
+                self.assertEqual(set(json.loads(message)), {'db', 'question', 'stage', 'schema'})
+                result['answer'] = json.dumps({'independent_sql':'SELECT x FROM items WHERE x > 3'})
+            return result
+        experiment.role_runner = model
+        await self.run_quietly(experiment)
+        rejected, = self.admission()['rejected']
+        self.assertEqual(rejected['rejection_codes'], ['independent_sql_result_mismatch'])
+        self.assertEqual(rejected['review']['approved'], True)
+        solves = [a for a in rejected['review_attempts'] if a['review_stage']=='solve']
+        self.assertEqual([a['review_attempt'] for a in solves], [1, 2])
+        self.assertTrue(all(a['result']['dataset_matches'] == {'original':True, 'fixture':False} for a in solves))
+
+    async def test_conflicting_blind_solutions_require_an_explained_approval(self):
+        experiment = await self.setup_experiment()
+        async def model(role, message, **kwargs):
+            result = await self.fake(role, message, **kwargs)
+            if role != 'reviewer':
+                return result
+            payload = json.loads(message)
+            number = experiment_context.get()['review_attempt']
+            if payload['stage'] == 'solve':
+                self.assertEqual(set(payload), {'db', 'question', 'stage', 'schema'})
+                if number == 1:
+                    result['answer'] = json.dumps({'independent_sql':'SELECT DISTINCT x FROM items'})
+            elif number == 2:
+                self.assertEqual(len(payload['blind_solutions']), 2)
+                self.assertIn('disagreement_resolution', payload['prior_review_error'])
+                result['answer'] = json.dumps({'approved':True, 'reason':'One row per item.',
+                    'disagreement_resolution':'DISTINCT loses the second item with the same x.'})
+            return result
+        experiment.role_runner = model
+        await self.run_quietly(experiment)
+        decision = self.admission()['admitted'][0]['provenance']['review']
+        self.assertEqual([a['review_attempt'] for a in decision['review_attempts']], [1, 2, 1, 2])
+        self.assertIn('DISTINCT', decision['review']['disagreement_resolution'])
+        self.assertFalse(decision['repair_history'])
 
     async def test_403_retries_identical_review_and_does_not_request_task_repair(self):
         experiment = await self.setup_experiment()
@@ -130,8 +242,9 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
             result = await self.fake(role,message,**kwargs)
             if role == 'reviewer' and json.loads(message)['stage'] == 'critique':
                 reviews += 1
-                if reviews == 1:
-                    result['answer'] = json.dumps({'approved':False,'reason':'Clarify duplicate handling.'})
+                if reviews <= 2:
+                    result['answer'] = json.dumps({'approved':False,'reason':'Clarify duplicate handling.',
+                                                   'defect_type':'output_contract'})
             if role == 'generator' and experiment_context.get()['phase']=='generation_repair':
                 feedback = kwargs['generator_context']['repair_feedback']
                 feedbacks.append(feedback)
@@ -142,7 +255,7 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
             return result
         experiment.role_runner = model
         await self.run_quietly(experiment)
-        self.assertEqual(reviews,2)
+        self.assertEqual(reviews,3)
         self.assertEqual(len(feedbacks),1)
         self.assertFalse(feedbacks[0]['rejection']['review']['approved'])
         self.assertTrue(feedbacks[0]['rejection']['independent_result_matches_reference'])
@@ -210,13 +323,13 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
                 candidate['question'] += f" Revision {feedback['repair_attempt']}."
                 save(kwargs['run_dir']/'candidates.json',[candidate])
             if role == 'reviewer' and json.loads(message)['stage'] == 'critique':
-                result['answer'] = json.dumps({'approved':False,'reason':'Still ambiguous.'})
+                result['answer'] = json.dumps({'approved':False,'reason':'Still ambiguous.', 'defect_type':'question'})
             return result
         experiment.role_runner = model
         report = await self.run_quietly(experiment)
         self.assertEqual(report['status'],'complete')
         self.assertEqual(sum(c['phase']=='generation_repair' for c in self.calls),2)
-        self.assertEqual(sum(c['role']=='reviewer' for c in self.calls),6)
+        self.assertEqual(sum(c['role']=='reviewer' for c in self.calls),9)
         self.assertEqual(len(self.admission()['admitted']),0)
         self.assertEqual(len(self.admission()['rejected'][0]['repair_history']),2)
 
@@ -228,7 +341,7 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
             result = await self.fake(role,message,**kwargs)
             if role == 'reviewer' and json.loads(message)['stage'] == 'solve':
                 reviews += 1
-                if reviews == 1:
+                if reviews <= 2:
                     result['answer'] = json.dumps({'independent_sql':'SELECT DISTINCT x FROM items'})
             if role == 'generator' and 'repair_feedback' in kwargs['generator_context']:
                 feedback = kwargs['generator_context']['repair_feedback']
@@ -239,7 +352,7 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
             return result
         experiment.role_runner = model
         await self.run_quietly(experiment)
-        self.assertEqual(reviews,2)
+        self.assertEqual(reviews,3)
         self.assertEqual(len(self.admission()['admitted']),1)
 
     async def test_stage_restart_reuses_completed_revision_and_review(self):
@@ -251,8 +364,9 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
             result = await self.fake(role,message,**kwargs)
             if role == 'reviewer' and json.loads(message)['stage'] == 'critique':
                 reviews += 1
-                if reviews == 1:
-                    result['answer'] = json.dumps({'approved':False,'reason':'Clarify output.'})
+                if reviews <= 2:
+                    result['answer'] = json.dumps({'approved':False,'reason':'Clarify output.',
+                                                   'defect_type':'output_contract'})
             if role == 'generator' and 'repair_feedback' in kwargs['generator_context']:
                 candidate = copy.deepcopy(kwargs['generator_context']['repair_feedback']['rejected_candidate'])
                 candidate['question'] += ' Output exactly one column x for each item.'
@@ -267,6 +381,6 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
         experiment.role_runner = model
         with patch('sql_evolution.experiment.save',side_effect=interrupted_save):
             await self.run_quietly(experiment)
-        self.assertEqual(reviews,2)
+        self.assertEqual(reviews,3)
         self.assertEqual(sum(c['phase']=='generation_repair' for c in self.calls),1)
         self.assertEqual(len(self.admission()['admitted']),1)

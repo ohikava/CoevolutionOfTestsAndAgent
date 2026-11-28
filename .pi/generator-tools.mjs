@@ -10,16 +10,13 @@ export default function (pi) {
   const names = ["read_case", "get_schema", "execute_sql", "add_case", "finish_generation"];
   let calls = 0, turns = 0, finished = false;
   let pending = Promise.resolve();
-  let explorationSinceSave = 0;
   let sqlRequests = 0;
-  const explorationLimit = 8;
   function finalizing() {
     return calls >= context.max_tool_calls - 1 || turns >= context.max_turns - 1
       || existsSync(join(dir, "generator-finalization.json"));
   }
   function activeTools() {
     if (finalizing()) return ["finish_generation"];
-    if (explorationSinceSave >= explorationLimit) return ["add_case", "finish_generation"];
     return names;
   }
   const text = (maxLength = 60000) => Type.String({ minLength: 1, maxLength });
@@ -78,12 +75,6 @@ export default function (pi) {
             throw new Error("The remaining budget is reserved for finish_generation; finish with the saved partial set now.");
           }
           if (++calls > context.max_tool_calls) throw new Error("Tool budget exhausted");
-          if (["read_case", "get_schema", "execute_sql"].includes(name)) {
-            if (explorationSinceSave >= explorationLimit) {
-              throw new Error("Exploration quota reached. Call add_case now; it executes both proposed queries and returns validation feedback.");
-            }
-            explorationSinceSave++;
-          }
           result = await action(args, signal);
           if (JSON.stringify(result).length > 60000) {
             result = { error: "Result exceeds 60000 characters; use a narrower query or table filter" };
@@ -94,8 +85,7 @@ export default function (pi) {
         }
         result.budget = { tool_calls_remaining: Math.max(0, context.max_tool_calls - calls),
           turns_remaining: Math.max(0, context.max_turns - turns), saved: candidates.length,
-          requested: context.count, exploration_calls_before_save: Math.max(0, explorationLimit - explorationSinceSave),
-          next_action: explorationSinceSave >= explorationLimit ? "Call add_case now" : "Work on one case, save it, then explore the next" };
+          requested: context.count };
         if (!finished) pi.setActiveTools(activeTools());
         appendFileSync(join(dir, "generator-tools.jsonl"), JSON.stringify({ tool: name, sql_requests: sqlRequests - requestsBefore, arguments: args, result, isError }) + "\n");
         return { content: [{ type: "text", text: JSON.stringify(result) }], details: result, isError,
@@ -158,7 +148,6 @@ export default function (pi) {
         if (same(gold, wrong)) throw new Error("Counterexample does not distinguish this case on actual data");
       }
       candidates.push(structuredClone(args)); seen.add(key);
-      explorationSinceSave = 0;
       writeFileSync(join(dir, "candidates.json"), JSON.stringify(candidates, null, 2));
       return { saved: candidates.length, remaining: context.count - candidates.length,
         reference_rows: gold.row_count, counterexample_rows: wrong.row_count,

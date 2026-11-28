@@ -311,7 +311,7 @@ console.log(JSON.stringify(outcomes));
         admitted, = validate_candidates([cases[1]], context, service)
         self.assertEqual(admitted['reference_execution']['rows'], [[9007199254740993]])
 
-    async def test_exploration_quota_requires_saving_before_more_probes(self):
+    async def test_exploration_can_continue_past_eight_calls_before_saving(self):
         (self.root / 'generator-context.json').write_text(json.dumps(self.context))
         (self.root / 'input-case.json').write_text(json.dumps(self.case))
         script = r'''
@@ -322,15 +322,18 @@ extension({registerTool:t=>tools.set(t.name,t),setActiveTools:n=>{active=n;},
   getActiveTools:()=>active,on:(e,f)=>{if(e==='session_start')f();}});
 const call=(n,a)=>tools.get(n).execute('id',a);
 for(let i=0;i<8;i++) await call('read_case',{instance_id:'local001'});
-const blocked=await call('get_schema',{db:'demo'});
+const available = [...active];
 globalThis.fetch=async (_url,options)=>{
+ if (options.method !== 'POST') return Response.json({objects:[]});
  const sql=JSON.parse(options.body).sql;
  const rows=sql.includes('DISTINCT')?[['a'],['b']]:[['a'],['a'],['b'],['b']];
  return Response.json({columns:['category'],rows,truncated:false,row_count:rows.length});
 };
 const c=JSON.parse(readFileSync('input-case.json','utf8'));
+const schema=await call('get_schema',{db:'demo'});
+const probe=await call('execute_sql',{db:'demo',sql:c.reference_sql});
 const saved=await call('add_case',c);
-console.log(JSON.stringify({blocked,saved}));
+console.log(JSON.stringify({available,schema,probe,saved}));
 '''
         process = await asyncio.create_subprocess_exec(
             str(ROOT / 'node_modules/node/bin/node'), '--input-type=module', '-e', script,
@@ -339,10 +342,11 @@ console.log(JSON.stringify({blocked,saved}));
         stdout, stderr = await process.communicate()
         self.assertEqual(process.returncode, 0, stderr.decode())
         result = json.loads(stdout)
-        self.assertTrue(result['blocked']['isError'])
-        self.assertIn('quota', result['blocked']['details']['error'])
+        self.assertTrue({'read_case', 'get_schema', 'execute_sql'} <= set(result['available']))
+        self.assertFalse(result['schema']['isError'])
+        self.assertFalse(result['probe']['isError'])
         self.assertFalse(result['saved']['isError'])
-        self.assertEqual(result['saved']['details']['budget']['exploration_calls_before_save'], 8)
+        self.assertEqual(result['saved']['details']['budget']['saved'], 1)
 
     async def test_focus_only_selected_failures_without_touching_source(self):
         report = await generate(self.opt, data_dir=self.data, count=1, dry_run=True,

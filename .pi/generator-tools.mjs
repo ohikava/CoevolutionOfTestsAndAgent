@@ -23,15 +23,26 @@ export default function (pi) {
     return names;
   }
   const text = (maxLength = 60000) => Type.String({ minLength: 1, maxLength });
+  const fixtureSchema = Type.Array(Type.Object({
+    table: text(200),
+    columns: Type.Array(text(200), { minItems: 1, maxItems: 64 }),
+    rows: Type.Array(Type.Array(Type.Union([Type.String({ maxLength: 1024 }), Type.Number(), Type.Null()]),
+      { minItems: 1, maxItems: 64 }), { minItems: 1, maxItems: 64 }),
+  }, { additionalProperties: false }), { minItems: 1, maxItems: 8 });
+  const rangeBound = Type.Union([Type.Number(), text(1024)]);
+  const rangeCheckSchema = Type.Object({
+    lower: rangeBound, upper: rangeBound, values_sql: text(),
+  }, { additionalProperties: false });
   const normalize = q => q.toLowerCase().replace(/[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/gu, " ").replace(/^ +| +$/g, "").replace(/[.?!]+$/, "");
   const seen = new Set(context.existing_questions.map(normalize));
-  async function request(db, sql, signal) {
+  async function request(db, sql, signal, fixture, rangeCheck) {
     if (!context.databases.includes(db)) throw new Error("Database outside development context");
-    const timeout = AbortSignal.timeout(12000);
+    const timeout = AbortSignal.timeout(rangeCheck ? 32000 : 12000);
     const options = { signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
-    const url = sql === undefined ? `${context.url}/schema?db=${encodeURIComponent(db)}` : `${context.url}/query`;
+    const url = sql === undefined ? `${context.url}/schema?db=${encodeURIComponent(db)}`
+      : `${context.url}/${rangeCheck ? "range-check" : "query"}`;
     if (sql !== undefined) Object.assign(options, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ db, sql, max_rows: 1000, timeout_seconds: 10 }) });
+      body: JSON.stringify({ db, sql, max_rows: 1000, timeout_seconds: 10, fixture, range_check: rangeCheck }) });
     if (sql !== undefined) sqlRequests++;
     const response = await fetch(url, options);
     const result = await response.json();
@@ -39,6 +50,8 @@ export default function (pi) {
     return result;
   }
   const rows = result => result.rows.map(r => JSON.stringify(r)).sort();
+  const same = (gold, wrong) =>
+    gold.columns.length === wrong.columns.length && JSON.stringify(rows(gold)) === JSON.stringify(rows(wrong));
   function register(name, description, properties, action) {
     pi.registerTool({ name, label: name, description,
       parameters: Type.Object(properties, { additionalProperties: false }),
@@ -96,13 +109,16 @@ export default function (pi) {
       if (table) result.objects = result.objects.filter(o => o.name === table);
       return result;
     });
-  register("execute_sql", "Probe a read-only query on a development database. At most 1000 rows; truncation is explicit.",
-    { db: text(200), sql: text() }, ({ db, sql }, signal) => request(db, sql, signal));
-  register("add_case", "Save a novel candidate after executing reference and plausible wrong SQL. Both must fit 1000 rows; reference must be nonempty and results differ. This does not certify semantics.",
+  register("execute_sql", "Probe a read-only query on a development database or on an optional fixture with the same schema and only the supplied rows. At most 1000 rows; truncation is explicit.",
+    { db: text(200), sql: text(), fixture: Type.Optional(fixtureSchema) },
+    ({ db, sql, fixture }, signal) => request(db, sql, signal, fixture));
+  register("add_case", "Save a candidate after checking execution and mutation results. For a bounded range, supply a fixture and range_check to verify coverage and reject SQL without the range predicate. All results must fit 1000 rows.",
     { question: text(12000), db: text(200), reference_sql: text(), counterexample_sql: text(),
       parent_failure_ids: Type.Array(text(100), { minItems: 1, maxItems: 20 }),
       targeted_change: text(6000), failure_hypothesis: text(6000), reference_explanation: text(12000),
-      difficulty: Type.Union(["easy", "medium", "hard"].map(v => Type.Literal(v))) },
+      difficulty: Type.Union(["easy", "medium", "hard"].map(v => Type.Literal(v))),
+      fixture: Type.Optional(fixtureSchema),
+      range_check: Type.Optional(rangeCheckSchema) },
     async (args, signal) => {
       if (candidates.length >= context.count) throw new Error("Candidate count reached");
       for (const value of Object.values(args)) {
@@ -114,17 +130,33 @@ export default function (pi) {
       }
       const key = normalize(args.question);
       if (seen.has(key)) throw new Error("Duplicate development question");
+      if (args.range_check !== undefined && !args.fixture) throw new Error("Range checks require a fixture");
+      if (args.range_check === undefined && /\/\* range:(?:start|end) \*\//u.test(args.reference_sql)) {
+        throw new Error("A marked range predicate requires range_check");
+      }
       const gold = await request(args.db, args.reference_sql, signal);
       const wrong = await request(args.db, args.counterexample_sql, signal);
-      if (gold.truncated || wrong.truncated || !gold.rows.length) throw new Error("Empty reference or truncated result");
-      if (gold.columns.length === wrong.columns.length && JSON.stringify(rows(gold)) === JSON.stringify(rows(wrong))) {
-        throw new Error("Counterexample does not distinguish this case on actual data");
+      if (gold.truncated || wrong.truncated) throw new Error("Truncated result on actual data");
+      let fixtureResult;
+      if (args.fixture !== undefined) {
+        const rangeResult = args.range_check === undefined ? undefined
+          : await request(args.db, args.reference_sql, signal, args.fixture, args.range_check);
+        const fixtureGold = rangeResult?.reference ?? await request(args.db, args.reference_sql, signal, args.fixture);
+        const fixtureWrong = await request(args.db, args.counterexample_sql, signal, args.fixture);
+        if (fixtureGold.truncated || fixtureWrong.truncated) throw new Error("Truncated result on fixture");
+        if (same(fixtureGold, fixtureWrong)) throw new Error("Counterexample does not distinguish this case on the fixture");
+        fixtureResult = { reference_rows: fixtureGold.row_count, counterexample_rows: fixtureWrong.row_count,
+          range_coverage: rangeResult?.coverage };
+      } else {
+        if (!gold.rows.length) throw new Error("Empty reference on actual data");
+        if (same(gold, wrong)) throw new Error("Counterexample does not distinguish this case on actual data");
       }
       candidates.push(structuredClone(args)); seen.add(key);
       explorationSinceSave = 0;
       writeFileSync(join(dir, "candidates.json"), JSON.stringify(candidates, null, 2));
       return { saved: candidates.length, remaining: context.count - candidates.length,
-        reference_rows: gold.row_count, counterexample_rows: wrong.row_count, status: "pending_semantic_review" };
+        reference_rows: gold.row_count, counterexample_rows: wrong.row_count,
+        fixture_result: fixtureResult, status: "pending_semantic_review" };
     });
   register("finish_generation", "Finish after saving exactly the requested number of candidates.", {}, () => {
     if (!context.allow_partial && candidates.length !== context.count) throw new Error(`Need ${context.count} cases; saved ${candidates.length}`);

@@ -6,9 +6,8 @@ from pathlib import Path
 from sql_evolution import agent
 from sql_evolution.artifacts import version_hash
 from sql_evolution.datasets import digest, read, save, solver_task, safe_id
-from sql_evolution.evaluation import Evaluator
+from sql_evolution.evaluation import Evaluator, FIXTURE_METRIC, METRIC, SYNTHETIC_METRIC, compare_rows
 from sql_evolution.progress import log_progress
-from sql_evolution.loop import SYNTHETIC_METRIC, compare_rows
 
 
 class BatchEvaluationError(RuntimeError):
@@ -46,6 +45,8 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
                 'tasks_sha256': digest(tasks), 'references_sha256':digest(reference_store),
                 'environment_hash':environment_hash, 'max_tool_calls': max_tool_calls, 'max_turns': max_turns,
                 'dataset_sha256': __import__('hashlib').sha256((data_dir/'spider2-lite.jsonl').read_bytes()).hexdigest()}
+    if any(ref.get('fixture') is not None for ref in reference_store.values()):
+        manifest['fixture_metric'] = FIXTURE_METRIC
     old = output_dir / 'manifest.json'
     if old.exists() and read(old) != manifest:
         raise ValueError('Cannot resume a batch with changed inputs')
@@ -59,7 +60,8 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
     for t in tasks:
         i = safe_id(t['instance_id'])
         if i in reference_store:
-            gold[i] = evaluator.service.query(t['db'], reference_store[i]['reference_sql'], 1000, 10)
+            ref = reference_store[i]
+            gold[i] = evaluator.service.query(t['db'], ref['reference_sql'], 1000, 10, fixture=ref.get('fixture'))
             if gold[i]['truncated']:
                 raise ValueError('Truncated reference')
         else:
@@ -74,8 +76,12 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
 
     async def process(task):
         i = task['instance_id']
-        key=digest([version_hash(agent_version),task,reference_store.get(i),environment_hash,
-                    max_tool_calls,max_turns,manifest['dataset_sha256']])
+        fixture = reference_store.get(i, {}).get('fixture')
+        identity = [version_hash(agent_version), task, reference_store.get(i), environment_hash,
+                    max_tool_calls, max_turns, manifest['dataset_sha256']]
+        if fixture is not None:
+            identity.append(FIXTURE_METRIC)
+        key = digest(identity)
         directory = output_dir/i
         record_path = directory/'evaluation.json'
         evaluation_attempt = 1
@@ -97,13 +103,18 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
             return read(directory/'evaluation.json'), False
         directory.mkdir(exist_ok=True)
         save(directory/'cache-key.json',key)
-        message = agent.task_message(task, data_dir) + f'\n\nBudget: {max_tool_calls} tool calls, {max_turns} assistant turns.'
+        message = agent.task_message(task, data_dir, synthetic_database=fixture is not None)
+        message += f'\n\nBudget: {max_tool_calls} tool calls, {max_turns} assistant turns.'
         context = dict(db=task['db'], url=service_url, max_tool_calls=max_tool_calls, max_turns=max_turns)
+        if fixture is not None:
+            context['fixture'] = fixture
         agent.validate_sql_context(context)
+        metric = (FIXTURE_METRIC if fixture is not None else SYNTHETIC_METRIC if i in gold
+                  else METRIC)
         # execute allocates a new attempt directory; failed executions stay auditable.
         try:
             result, execution_dir = await execute('agent', message, directory, metadata={**(metadata or {}),
-                'task_id': i, 'task_source': provenance[i]['source'], 'metric_version': SYNTHETIC_METRIC if i in gold else 'spider2-lite-column-v1', 'agent_version': version_hash(agent_version)},
+                'task_id': i, 'task_source': provenance[i]['source'], 'metric_version': metric, 'agent_version': version_hash(agent_version)},
                 sql_context=context, agent_version=agent_version, langfuse=langfuse)
         except BaseException:
             log_progress(output_dir, label=label + ' — прервано')
@@ -122,13 +133,14 @@ async def run_batch(tasks, reference_store, *, output_dir, agent_version, data_d
             if i not in gold:
                 record = evaluator.evaluate(i, sql)
             else:
-                record = dict(instance_id=i, metric=SYNTHETIC_METRIC, score=0, status='missing_submission')
+                record = dict(instance_id=i, metric=metric, score=0, status='missing_submission')
                 if sql:
                     try:
-                        pred = evaluator.service.query(task['db'], sql, 1000, 10)
-                        # An admitted reference fits the cap, so an oversized prediction differs in row count.
+                        pred = evaluator.service.query(task['db'], sql, 1000, 10, fixture=fixture)
                         matched = not pred['truncated'] and compare_rows(pred, gold[i])
                         record.update(score=int(matched), status='correct' if matched else 'incorrect')
+                        if fixture is not None:
+                            record['dataset_matches'] = {'fixture': matched}
                     except sqlite3.Error as exc:
                         record.update(status='execution_error', error=str(exc))
                     except (ValueError, OverflowError) as exc:

@@ -1,4 +1,4 @@
-"""Execution scoring for the local Spider 2.0-Lite tasks (no model/API calls).
+"""Execution scoring for benchmark and synthetic tasks (no model/API calls).
 
 The column-wise metric follows data's evaluation_suite/evaluate.py, including
 extra predicted columns and NULL-to-zero normalization. It is not row equality.
@@ -19,10 +19,28 @@ import time
 from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA
 
 METRIC = "spider2-lite-column-v1"
+SYNTHETIC_METRIC = "synthetic-whole-row-multiset-v1"
+FIXTURE_METRIC = "synthetic-mutation-fixture-v2"
 # CSV NA spellings used by the benchmark's pandas reader.
 NA_VALUES = {"", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN",
              "-nan", "1.#IND", "1.#QNAN", "<NA>", "N/A", "NA", "NULL", "NaN",
              "None", "n/a", "nan", "null"}
+
+
+def compare_rows(pred: dict, gold: dict) -> bool:
+    """Keep column positions, NULLs and duplicate rows. Ignore row order and aliases."""
+    if pred['truncated'] or gold['truncated']:
+        raise ValueError('Truncated results cannot be scored')
+
+    def rows(result):
+        return Counter(json.dumps(row, ensure_ascii=False) for row in result['rows'])
+
+    return len(pred['columns']) == len(gold['columns']) and rows(pred) == rows(gold)
+
+
+def compare_cases(predictions, references):
+    return [not pred['truncated'] and compare_rows(pred, ref)
+            for pred, ref in zip(predictions, references, strict=True)]
 
 
 def _columns(rows: list[list[str]], width: int) -> list[list]:

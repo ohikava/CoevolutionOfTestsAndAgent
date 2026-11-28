@@ -51,6 +51,19 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                 result = await run_synthetic(generation, agent_version=current_version(ROOT), output_dir=root / 'failure', data_dir=root)
             self.assertEqual(result['correct'], 0)
             self.assertEqual(result['scored'], 1)
+            fixture = [{'table': 't', 'columns': ['x'], 'rows': [[7]]}]
+            (generation / 'references.json').write_text(json.dumps([
+                {**tasks[0], 'reference_sql': 'SELECT x FROM t', 'fixture': fixture}]))
+
+            async def solve_on_fixture(role, message, **kwargs):
+                self.assertEqual(kwargs['sql_context']['fixture'], fixture)
+                self.assertIn('synthetic database assigned', message)
+                return {'answer': 'SELECT x FROM t WHERE x = 7'}
+
+            with patch('sql_evolution.loop.run_role', side_effect=solve_on_fixture):
+                result = await run_synthetic(generation, agent_version=current_version(ROOT),
+                                             output_dir=root / 'fixture', data_dir=root)
+            self.assertEqual(result['correct'], 1)
 
     async def test_rejected_optimization_does_not_generate(self):
         with tempfile.TemporaryDirectory() as temp:

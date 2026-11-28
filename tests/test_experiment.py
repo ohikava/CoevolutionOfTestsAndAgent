@@ -37,6 +37,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.good=False
         self.regress=False
         self.reject_review=False
+        self.use_fixture=False
 
     def config(self, **overrides):
         return {**DEFAULTS,'candidate_repair_attempts':0,'failure_policy':'strict','replicates':1,'max_iterations':3,'checkpoint_iterations':[0,1,2,3],
@@ -58,7 +59,14 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             if self.regress and 'local001' in message and 'A valid change' not in kwargs['agent_version']['prompt']:
                 answer='SELECT x FROM items'
             if 'syn-' in message:
-                answer='SELECT DISTINCT x FROM items'
+                if self.use_fixture:
+                    self.assertEqual(kwargs['sql_context']['fixture'],
+                                     [{'table':'items','columns':['x'],'rows':[[3],[4]]}])
+                    self.assertIn('synthetic database assigned', message)
+                    answer='SELECT x FROM items'
+                else:
+                    self.assertNotIn('fixture', kwargs['sql_context'])
+                    answer='SELECT DISTINCT x FROM items'
             if context['phase']=='checkpoint_holdout':
                 self.assertTrue(read(self.directory/'state.json')['training_frozen'])
                 arms=read(self.directory/'state.json')['arms']
@@ -82,9 +90,15 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 reference_sql='SELECT x FROM items',counterexample_sql='SELECT DISTINCT x FROM items',
                 parent_failure_ids=[failures[0]['instance_id']],targeted_change='Preserve duplicates',
                 failure_hypothesis='May deduplicate',reference_explanation='One value per item',difficulty='easy')
+            if self.use_fixture:
+                candidate.update(question='Return x for all items whose x value is at least 3.',
+                                 reference_sql='SELECT x FROM items WHERE x >= 3',
+                                 counterexample_sql='SELECT x FROM items WHERE x > 3',
+                                 fixture=[{'table':'items','columns':['x'],'rows':[[3],[4]]}])
             save(run_dir/'candidates.json',[candidate])
             return dict(status='completed',answer='done',usage=usage)
-        return dict(status='completed',answer=json.dumps(dict(approved=not self.reject_review,reason='One row per item',independent_sql='SELECT x FROM items')),usage=usage)
+        independent = 'SELECT x FROM items WHERE x >= 3' if self.use_fixture else 'SELECT x FROM items'
+        return dict(status='completed',answer=json.dumps(dict(approved=not self.reject_review,reason='One row per item',independent_sql=independent)),usage=usage)
 
     async def create_run(self, cfg=None):
         self.directory=self.root/'experiment'
@@ -121,6 +135,21 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r['iterations']==30 and r['unchanged']==30 for r in report['finals']))
         self.assertTrue(all(r['stable_iteration']==0 for r in report['finals']))
         self.assertTrue((self.directory/'split-42/replicate-0/dynamic/checkpoints/30.json').exists())
+
+    async def test_fixture_admission_and_scoring_in_dynamic_train(self):
+        self.use_fixture = True
+        experiment = await self.create_run(self.config(max_iterations=1, checkpoint_iterations=[0, 1]))
+        await experiment.run()
+        checkpoint = read(self.directory/'split-42/replicate-0/dynamic/checkpoints/1.json')
+        task_id, = checkpoint['dataset']['references']
+        self.assertIn('fixture', checkpoint['dataset']['references'][task_id])
+        evaluation = read(Path(checkpoint['batch'])/task_id/'evaluation.json')
+        self.assertEqual(evaluation['metric'], 'synthetic-mutation-fixture-v2')
+        # The unfiltered submission matches on the fixture, but includes extra rows on the original data.
+        self.assertEqual(evaluation['score'], 1)
+        context = build_context(Path(checkpoint['batch']))
+        case = next(c for c in context['cases'] if c['instance_id'] == task_id)
+        self.assertEqual(case['evaluation']['dataset_matches'], {'fixture': True})
 
     async def test_provider_failure_preserves_other_arm_and_resume(self):
         experiment=await self.create_run(self.config(network_max_attempts=1, network_retry_delay_seconds=0))

@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-from collections import Counter
 from datetime import datetime, timezone
 import difflib
 import hashlib
@@ -15,9 +14,10 @@ from uuid import uuid4
 
 from sql_evolution.artifacts import load_version, validate_version, version_hash
 from sql_evolution.datasets import digest
+from sql_evolution.evaluation import compare_rows
 from sql_evolution.optimizer import validate_context as validate_optimizer_context
 from sql_evolution.pi import ROOT, run_role
-from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA
+from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA, RANGE_START, RANGE_END
 
 
 class DatabaseChangedError(ValueError):
@@ -91,11 +91,17 @@ def validate_candidates(candidates: list[dict], context: dict, service: Database
     fields = {"question", "db", "reference_sql", "counterexample_sql", "parent_failure_ids",
               "targeted_change", "failure_hypothesis", "reference_explanation", "difficulty"}
     for case in candidates:
-        if not isinstance(case, dict) or set(case) != fields:
+        if not isinstance(case, dict) or set(case) - {"fixture", "range_check"} != fields:
             raise ValueError("Invalid candidate fields")
+        fixture = case.get("fixture")
+        if "fixture" in case and not isinstance(fixture, list):
+            raise ValueError("Invalid mutation fixture")
         for key in fields - {"parent_failure_ids"}:
             if not isinstance(case[key], str) or not case[key].strip() or len(case[key]) > 60000:
                 raise ValueError(f"Invalid candidate text: {key}")
+        if ("range_check" not in case
+                and any(marker in case["reference_sql"] for marker in (RANGE_START, RANGE_END))):
+            raise ValueError("A marked range predicate requires range_check")
         parents = case["parent_failure_ids"]
         if (not isinstance(parents, list) or not parents or any(not isinstance(i, str) for i in parents)
                 or len(set(parents)) != len(parents) or not set(parents) <= failures.keys()):
@@ -110,16 +116,25 @@ def validate_candidates(candidates: list[dict], context: dict, service: Database
         if key in seen:
             raise ValueError("Duplicate development question")
         seen.add(key)
-        gold = service.query(case["db"], case["reference_sql"], max_rows=1000, timeout_seconds=10)
-        wrong = service.query(case["db"], case["counterexample_sql"], max_rows=1000, timeout_seconds=10)
-        if gold["truncated"] or wrong["truncated"] or not gold["rows"]:
-            raise ValueError("References must be nonempty and both results must fit 1000 rows")
-        # Compare whole rows, retaining NULLs and duplicates, ignoring column aliases/order of rows.
-        rows = lambda result: Counter(json.dumps(row, ensure_ascii=False) for row in result["rows"])
-        if len(gold["columns"]) == len(wrong["columns"]) and rows(gold) == rows(wrong):
-            raise ValueError("Counterexample does not expose a failure on this database")
-        validated.append({**case, "validation_status": "pending_semantic_review",
-                          "reference_execution": gold, "counterexample_execution": wrong})
+        gold = service.query_cases(case["db"], case["reference_sql"], fixture)
+        wrong = service.query_cases(case["db"], case["counterexample_sql"], fixture)
+        if any(result["truncated"] for result in gold + wrong):
+            raise ValueError("All results must fit 1000 rows")
+        if fixture is None and not gold[0]["rows"]:
+            raise ValueError("Reference must be nonempty without a mutation fixture")
+        if compare_rows(gold[-1], wrong[-1]):
+            target = "the fixture" if fixture is not None else "actual data"
+            raise ValueError(f"Counterexample does not distinguish this case on {target}")
+        record = {**case, "validation_status": "pending_semantic_review",
+                  "reference_execution": gold[0], "counterexample_execution": wrong[0]}
+        if fixture is not None:
+            record.update(fixture_reference_execution=gold[1], fixture_counterexample_execution=wrong[1])
+        if "range_check" in case:
+            checked_range = service.check_range(case["db"], case["reference_sql"], fixture, case["range_check"],
+                                                reference=gold[-1])
+            record.update(range_coverage=checked_range["coverage"],
+                          unfiltered_fixture_execution=checked_range["unfiltered"])
+        validated.append(record)
     return validated
 
 

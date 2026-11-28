@@ -24,7 +24,8 @@ class SQLServerTests(unittest.TestCase):
         (root / 'spider2-lite.jsonl').write_text(json.dumps(
             {'instance_id': 'local001', 'db': 'demo'}) + '\n')
         with sqlite3.connect(root / 'resource/databases/demo.sqlite') as conn:
-            conn.executescript('CREATE TABLE items(id INTEGER); INSERT INTO items VALUES (1),(2),(3);')
+            conn.executescript('CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1),(2),(3);'
+                               'CREATE TABLE links(item_id INTEGER REFERENCES items(id), label TEXT UNIQUE);')
         cls.service = DatabaseService(root)
         cls.server = ThreadingHTTPServer(('127.0.0.1', 0), partial(Handler, service=cls.service))
         cls.thread = Thread(target=cls.server.serve_forever, daemon=True)
@@ -60,6 +61,20 @@ class SQLServerTests(unittest.TestCase):
         self.assertEqual(data['columns'], ['id'])
         self.assertEqual(data['rows'], [[1], [2]])
         self.assertTrue(data['truncated'])
+
+    def test_fixture_checks_constraints_and_keeps_data_isolated(self):
+        sql = 'SELECT i.id, l.label FROM items i LEFT JOIN links l ON l.item_id = i.id ORDER BY i.id'
+        child = {'table': 'links', 'columns': ['item_id', 'label'], 'rows': [[4, 'test']]}
+        parent = {'table': 'items', 'columns': ['id'], 'rows': [[4], [5]]}
+        payload = {'db': 'demo', 'sql': sql}
+        self.assertEqual(self.request('/query', {**payload, 'fixture': [child, parent]})[1]['rows'],
+                         [[4, 'test'], [5, None]])
+        for fixture in ([child], [{**child, 'rows': [[4, 'test'], [4, 'test']]}, parent]):
+            with self.subTest(fixture=fixture):
+                self.assertEqual(self.request('/query', {**payload, 'fixture': fixture})[0], 400)
+        self.assertEqual(self.request('/query', {**payload, 'fixture': [parent],
+                                                'sql': 'DELETE FROM items RETURNING id'})[0], 400)
+        self.assertEqual(self.request('/query', payload)[1]['rows'], [[1, None], [2, None], [3, None]])
 
     def test_writes_attach_and_extension_loading_denied(self):
         for sql in ['DELETE FROM items', 'DROP TABLE items', "ATTACH ':memory:' AS other",
@@ -118,6 +133,19 @@ console.log(JSON.stringify(results));
         self.assertTrue(results[4]['isError'])
         self.assertEqual((directory / 'final.sql').read_text(), 'SELECT id FROM items ORDER BY id\n')
         self.assertEqual(len((directory / 'sql-tools.jsonl').read_text().splitlines()), 5)
+        (directory / 'sql-context.json').write_text(json.dumps({
+            'db': 'demo', 'url': self.url, 'max_tool_calls': 4, 'max_turns': 12,
+            'fixture': [{'table': 'items', 'columns': ['id'], 'rows': [[9]]}]}))
+        process = subprocess.run([str(root / 'node_modules/node/bin/node'), '--input-type=module',
+                                  '-e', script, (root / '.pi/sql-tools.mjs').as_uri()],
+                                 cwd=directory, capture_output=True, text=True, timeout=15)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        results = json.loads(process.stdout)
+        self.assertEqual(results[0]['details']['dataset'], 'fixture')
+        self.assertEqual(results[2]['details']['rows'], [[1]])
+        self.assertTrue(results[3]['terminate'])
+        execution = json.loads((directory / 'submission.json').read_text())['execution']
+        self.assertEqual(execution['rows'], [[9]])
         # A separate session enforces its own call budget before another HTTP request.
         (directory / 'sql-context.json').write_text(json.dumps({
             'db': 'demo', 'url': self.url, 'max_tool_calls': 1, 'max_turns': 12}))

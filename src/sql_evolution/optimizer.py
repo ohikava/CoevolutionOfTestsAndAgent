@@ -65,7 +65,7 @@ def load_observations(batch_dir: Path, *, max_tool_calls: int = 100, max_turns: 
         result = json.loads(result_path.read_text()) if result_path.exists() else {}
         submission = batch_dir / "submissions" / f"{task_id}.sql"
         evaluation = {k: v for k, v in by_id[task_id].items()
-                      if k in ("instance_id", "status", "score", "error", "row_count", "metric")}
+                      if k in ("instance_id", "status", "score", "error", "row_count", "metric", "dataset_matches")}
         cases.append({"instance_id": task_id, "question": task["question"], "db": task["db"],
                       "input": (directory / "input.txt").read_text(),
                       "evaluation": evaluation, "solver_status": result.get("status"),

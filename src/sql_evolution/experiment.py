@@ -58,20 +58,43 @@ def search_seed(split_seed, replicate):
 
 
 def experiment_splits(tasks, cfg):
-    if cfg['arms'] == GEPA_ARMS:
-        return [make_gepa_split(tasks, seed, cfg['train_fraction'], cfg['validation_fraction'])
-                for seed in cfg['split_seeds']]
-    return [make_split(tasks, seed, cfg['train_fraction'], cfg['split_mode']) for seed in cfg['split_seeds']]
+    splits = []
+    for seed in cfg['split_seeds']:
+        gepa = cfg['arms'] == GEPA_ARMS
+        split = (make_gepa_split(tasks, seed, cfg['train_fraction'], cfg['validation_fraction'])
+                 if gepa else make_split(tasks, seed, cfg['train_fraction'], cfg['split_mode']))
+        percent = cfg.get('dataset_percent', 100)
+        if percent < 100:
+            key = 'train_initial' if gepa else 'train'
+            full = split[key]
+            ranked = sorted(full, key=lambda t: digest(['train-subset', seed, t['instance_id']]))
+            count = (len(full) * percent + 99) // 100
+            split[key] = sorted(ranked[:count], key=lambda t: t['instance_id'])
+            if gepa:
+                ids = [t['instance_id'] for t in split[key]]
+                split['ids'][key] = ids
+                split['ids_sha256'][key] = digest(ids)
+                split['dataset_sha256'][key] = digest(split[key])
+            del split['sha256']
+            split['sha256'] = digest(split)
+        splits.append(split)
+    return splits
 
 
 def configuration(path):
     supplied = tomllib.loads(Path(path).read_text())
     is_gepa = supplied.get('arms') == GEPA_ARMS
     defaults = {**DEFAULTS, **GEPA_DEFAULTS, **GEPA_SEARCH, 'failure_policy': 'strict'} if is_gepa else DEFAULTS
-    unknown = set(supplied) - set(defaults) - {'data_dir'}
+    unknown = set(supplied) - {'dataset_percentages', 'data_dir'} - set(defaults)
     if unknown:
         raise ValueError(f'Unknown configuration fields: {sorted(unknown)}')
     cfg = {**defaults, **supplied}
+    if 'dataset_percentages' in cfg:
+        sizes = cfg['dataset_percentages']
+        if (not isinstance(sizes, list) or not sizes
+                or any(type(n) is not int or not 1 <= n <= 100 for n in sizes)
+                or sizes != sorted(set(sizes))):
+            raise ValueError('dataset_percentages must be increasing integers between 1 and 100')
     if (cfg['arms'] not in (['static', 'dynamic'], GEPA_ARMS)
             or cfg['training_protocol'] != defaults['training_protocol']
             or cfg['update_policy'] != defaults['update_policy']):
@@ -207,13 +230,18 @@ def upgrade_runner(directory):
     print('Runner upgrade recorded; original manifest and completed evaluations retained.', flush=True)
 
 
-def prepare(directory, cfg, data_dir, *, config_source=None):
-    directory.mkdir(parents=True, exist_ok=False)
+def prepare_inputs(data_dir):
     evaluator = Evaluator(data_dir)
     tasks = select_tasks(data_dir, limit=None)
     for task in tasks:
         task_message(task, data_dir)
         evaluator.references(task['instance_id'])
+    return tasks, fingerprint(data_dir)
+
+
+def prepare(directory, cfg, data_dir, *, config_source=None, inputs=None):
+    directory.mkdir(parents=True, exist_ok=False)
+    tasks, files = inputs if inputs is not None else prepare_inputs(data_dir)
     splits = experiment_splits(tasks, cfg)
     save(directory/'split.json', splits)
     save(directory/'config.json', cfg)
@@ -235,7 +263,7 @@ def prepare(directory, cfg, data_dir, *, config_source=None):
                        if gepa else {}))
                for s in splits for r in range(cfg['replicates']) for a in cfg['arms']]
     save(directory/'manifest.json', dict(experiment_id=directory.name, config_sha256=digest(cfg),
-        files=fingerprint(data_dir), git_sha=command('git','rev-parse','HEAD'),
+        files=files, git_sha=command('git','rev-parse','HEAD'),
         git_dirty=command('git','status','--porcelain'), python=platform.python_version(),
         node=node_version(),
         initial_agent_sha256=version_hash(version), data_dir=str(data_dir.resolve()),
@@ -585,10 +613,15 @@ class Experiment:
                     review = json.loads(response['answer'].strip().removeprefix('```json').removesuffix('```'))
                     if type(review.get('approved')) is not bool or not isinstance(review.get('reason'),str):
                         raise ValueError('Invalid reviewer decision')
-                    independent = service.query(candidate['db'],review['independent_sql'],1000,10)
-                    from sql_evolution.loop import compare_rows
-                    matches = compare_rows(independent,checked['reference_execution'])
-                    stable = compare_rows(checked['reference_execution'],service.query(candidate['db'],candidate['reference_sql'],1000,10))
+                    fixture = candidate.get('fixture')
+                    independent = service.query_cases(candidate['db'], review['independent_sql'], fixture)
+                    from sql_evolution.evaluation import compare_cases
+                    reference = [checked['reference_execution']]
+                    if fixture is not None:
+                        reference.append(checked['fixture_reference_execution'])
+                    matches = all(compare_cases(independent, reference))
+                    replayed = service.query_cases(candidate['db'], candidate['reference_sql'], fixture)
+                    stable = all(compare_cases(replayed, reference))
                     approved = review['approved'] and matches and stable
                     codes = ([] if review['approved'] else ['reviewer_rejected'])
                     if not matches:
@@ -633,7 +666,7 @@ class Experiment:
             existing = [q for q in context['existing_questions']
                         if question_key(q) not in own_questions or question_key(q) in fixed_questions]
             feedback = {'rejected_candidate':candidate,'rejection':decision,'repair_attempt':attempt+1,
-                'instruction':'Correct the concrete defects in the question, reference SQL, or counterexample. '
+                'instruction':'Correct the concrete defects in the question, reference SQL, counterexample, fixture, or range check. '
                     'Preserve the intended skill and allowed parent database. You may retain the question text '
                     'if only SQL is wrong. Address inconsistent reviewer feedback explicitly; admission still '
                     'requires a new independent review. Submit exactly one corrected case with add_case and finish_generation.'}
@@ -1036,7 +1069,89 @@ async def launch(args):
         source = args.config or ROOT/'configs/comparison.toml'
         cfg=configuration(source)
         directory=(args.output_dir or ROOT/'runs'/('comparison-'+uuid4().hex[:12])).resolve()
-        prepare(directory,cfg,Path(cfg.get('data_dir',DEFAULT_DATA)),config_source=source)
+        data_dir = Path(cfg.get('data_dir', DEFAULT_DATA))
+        if 'dataset_percentages' in cfg:
+            prepare_sizes(directory, cfg, data_dir, source)
+        else:
+            prepare(directory, cfg, data_dir, config_source=source)
+    cfg = read(directory/'config.json')
+    if 'dataset_percentages' in cfg:
+        await run_sizes(directory, cfg, args)
+    else:
+        await run_prepared(directory, args)
+
+
+def size_directory(directory, percent):
+    return directory / f'{directory.name}-{percent}pct'
+
+
+def prepare_sizes(directory, cfg, data_dir, source):
+    if directory.exists():
+        raise FileExistsError(f'Run directory already exists: {directory}')
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    inputs = prepare_inputs(data_dir)
+    base = {k: v for k, v in cfg.items() if k != 'dataset_percentages'}
+    # Publish the grid only after every independently resumable run is ready.
+    with tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
+        staged = Path(tmp)/directory.name
+        for percent in cfg['dataset_percentages']:
+            prepare(size_directory(staged, percent), {**base, 'dataset_percent': percent},
+                    data_dir, config_source=source, inputs=inputs)
+        save(staged/'config.json', cfg)
+        staged.rename(directory)
+
+
+async def run_sizes(directory, cfg, args):
+    rows = []
+    with (directory/'runner.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Another runner owns this experiment')
+        for percent in cfg['dataset_percentages']:
+            child = size_directory(directory, percent)
+            child_cfg = read(child/'config.json')
+            expected = {k: v for k, v in cfg.items() if k != 'dataset_percentages'}
+            if child_cfg != {**expected, 'dataset_percent': percent}:
+                raise ValueError(f'Size configuration differs: {child}')
+            if args.dry_run or read(child/'state.json')['status'] != 'complete':
+                await run_prepared(child, args)
+            if args.dry_run:
+                continue
+            row = size_result(child, percent, cfg)
+            rows.append(row)
+            save(directory/'size-comparison.json', rows)
+
+
+def size_result(child, percent, cfg):
+    gepa = cfg['arms'] == GEPA_ARMS
+    report_name = 'summary.json' if gepa else 'comparison.json'
+    result = read(child/report_name)
+    splits = read(child/'split.json')
+    row = dict(dataset_percent=percent, report=str((child/report_name).relative_to(child.parent)),
+               initial_train_sizes={s['seed']: len(s['train_initial' if gepa else 'train']) for s in splits})
+    if gepa:
+        row.update({k: result[k] for k in ('primary_pairs_complete',
+                   'primary_delta_accuracy', 'stability_rates') if k in result})
+        plans = {p['run_id']: p for p in read(child/'manifest.json')['planned_runs']}
+        paired_rounds = {(p['split_seed'], p['replicate_id']): p['primary'].get('iteration')
+                         for p in result.get('pairs', [])}
+        row['arms'] = []
+        for arm in result['arms']:
+            plan = plans[arm['run_id']]
+            iteration = paired_rounds.get((plan['split_seed'], plan['replicate_id']))
+            point = arm['points'][-1 if iteration is None else iteration]
+            row['arms'].append({**plan, 'candidate_id': point['candidate_id'], 'iteration': point.get('iteration'),
+                                'holdout_accuracy': point.get('score', {}).get('accuracy'),
+                                'completed_rounds': arm['completed_rounds'],
+                                'training_cost_usd': arm['training']['cost_usd']})
+    else:
+        row['arms'] = result['finals']
+        row['aggregate'] = result['aggregate']
+    return row
+
+
+async def run_prepared(directory, args):
     lock=(directory/'runner.lock').open('a')
     try:
         try:

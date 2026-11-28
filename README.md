@@ -367,10 +367,27 @@ uv run --env-file .env python -m sql_evolution.generator runs/<accepted-optimiza
 | `finish_generation()` | Завершить после сохранения заданного числа кандидатов |
 
 Для каждого кандидата генератор пишет `reference_sql` и правдоподобный
-`counterexample_sql`, моделирующий предполагаемую ошибку решателя. Оба выполняются
-на реальных данных и должны давать разные результаты. Пустой результат эталона,
-обрезанный результат любого запроса (больше 1000 строк), неизвестные базы/родительские
-ошибки и повторы вопросов отклоняются. Сравнение сохраняет целые строки, NULL и
+`counterexample_sql`, моделирующий предполагаемую ошибку решателя. По подходу
+[XData](https://arxiv.org/abs/1411.6704) генератор подбирает синтетические строки,
+на которых результаты эталона и мутации расходятся. Например, чтобы отличить
+`>=` от `>`, можно добавить строку со значением ровно на границе. Поле
+`fixture` содержит до восьми таблиц и до 64 строк суммарно. SQLite создаёт
+их во временной базе в памяти по исходной схеме и проверяет ограничения.
+Оба SQL выполняются на исходной базе и на синтетических данных. Без `fixture`
+расхождение и непустой эталон требуются на исходной базе. Для вопроса с `fixture`
+инструменты решателя работают с привязанной синтетической базой, и его финальный
+SQL сравнивается с эталоном только на ней. Остальные вопросы используют исходную
+базу.
+
+Если вопрос фильтрует по интервалу с двумя границами, генератор добавляет строки
+ниже интервала, на нижней границе, внутри, на верхней границе и выше интервала.
+Поле `range_check` задаёт границы и SQL для чтения сравниваемых значений.
+`add_case` проверяет покрытие и сам заменяет помеченный предикат диапазона
+на истинное условие. Если результат на синтетических строках совпадает с
+эталоном, кандидат отклоняется.
+
+Обрезанный результат любого запроса (больше 1000 строк), неизвестные
+базы/родительские ошибки и повторы вопросов отклоняются. Сравнение сохраняет целые строки, NULL и
 дубликаты; порядок строк и имена колонок игнорируются. Следовательно, ошибки только
 в сортировке этим фильтром не выявляются. Дедупликация нормализует регистр, пробелы
 и конечную пунктуацию; смысловые парафразы требуют отдельного review.
@@ -429,7 +446,7 @@ uv run --locked --env-file .env python -m sql_evolution.experiment --config conf
 `configs/comparison.toml` preregisters three split seeds, three paired repeats per
 split, 30 optimization attempts, every checkpoint from 0 through 30, a holdout
 threshold of `>= 0.80`, and at least three checkpoints in the final uninterrupted
-successful suffix. Training of **all** planned trajectories finishes before any
+successful suffix. Within each dataset size, training of all planned trajectories finishes before
 holdout execution. Every valid update is applied, including regressions; unchanged
 and no-failure rounds consume an iteration. The final agent is always checkpoint 30.
 The shorter `configs/comparison-smoke.toml` checks plumbing, not the research hypothesis.
@@ -470,7 +487,7 @@ fill `manual_decision` with `approve`, `reject` or `ambiguous` and add notes. Re
 recomputes disagreement counts without changing frozen trajectories. Synthetic scores preserve whole rows, NULLs and duplicates;
 benchmark scores retain the Spider column metric. Their mixture is diagnostic only.
 
-Outputs include `state.json`, `manifest.json`, `split.json`, immutable dataset and
+Each size directory contains `state.json`, `manifest.json`, `split.json`, immutable dataset and
 agent checkpoints, all role artifacts, `ledger.json`, `comparison.json`,
 `iterations.csv`, `checkpoints.csv`, `finals.csv`, `paired.csv`, and SVG curves.
 Cost reports retain unknown expenses and a known subtotal, include failed calls and
@@ -507,7 +524,7 @@ Restored/cached evaluations count toward progress without being counted as new c
 For an already running process, a separate read-only watcher provides the same view:
 
 ```bash
-uv run --locked python -m sql_evolution.progress runs/comparison-EXPERIMENT_ID --watch
+uv run --locked python -m sql_evolution.progress runs/comparison/comparison-5pct --watch
 ```
 
 The watcher prints after five additional saved evaluations or a batch transition;
@@ -731,7 +748,7 @@ same runtime. The GEPA engine state, round journals and admission records let
 the runner reuse confirmed results. Search is bounded by `max_iterations`
 and `max_metric_calls`.
 
-The main run writes `summary.json`, `paired-tasks.csv`,
+Each GEPA size directory contains `summary.json`, `paired-tasks.csv`,
 `holdout-by-round.svg`, `ledger.json` and a `semantic-audit.csv` sample
 when synthetic cases were admitted. Each round selects the best version so far
 on the validation set. The primary comparison uses the last completed round
@@ -742,3 +759,23 @@ candidate's validation in `training` and usage for that round in
 `iteration_cost`. Both contain `tokens`, a `token_breakdown` with input,
 output, cache reads and cache writes, and `cost_usd`. When cost data is
 incomplete, `cost_usd` is null and `known_cost_usd` preserves the available subtotal.
+
+### Comparing training set sizes
+
+Both main comparison profiles run independent self-improvement cycles at 5%, 25%,
+50%, 75% and 100% of the original training partition. For each split seed, the
+smaller samples are nested within the larger ones. Counts round up to whole
+tasks. GEPA validation and final holdout membership stay fixed across sizes.
+Each pair starts from the same initial agent and training tasks. Generated tasks
+belong only to the dynamic arm that produced them.
+
+Run `./run-experiment.sh comparison --output-dir runs/scaling` for GEPA, or
+use the Python runner with `--config configs/comparison.toml` for static/dynamic.
+The runner processes sizes sequentially. Each child directory (e.g.
+`runs/scaling/scaling-5pct/`) is a standalone experiment with its own split,
+checkpoints, logs, ledger and reports. Point the progress monitor at a child.
+The parent writes `size-comparison.json` after each completed size, including
+actual starting counts per seed and holdout accuracy per run. GEPA accuracy is
+reported at the last shared round for each pair.
+Resume the whole series with `./run-experiment.sh resume runs/scaling`.
+Pilot and smoke profiles still run once at full size.

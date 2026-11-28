@@ -68,6 +68,44 @@ class GeneratorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'changed'):
             validate_candidates([self.case], self.context, service)
 
+    async def test_fixture_distinguishes_mutation_when_development_rows_do_not(self):
+        service = DatabaseService(self.data)
+        case = {**self.case, 'question': 'Return all amounts of at least 4.',
+                'reference_sql': 'SELECT amount FROM items WHERE amount >= 4',
+                'counterexample_sql': 'SELECT amount FROM items WHERE amount > 4',
+                'fixture': [{'table': 'items', 'columns': ['amount'], 'rows': [[4], [5]]}]}
+        checked, = validate_candidates([case], self.context, service)
+        self.assertEqual(checked['reference_execution']['rows'], [])
+        self.assertEqual(checked['counterexample_execution']['rows'], [])
+        self.assertEqual(checked['fixture_reference_execution']['rows'], [[4], [5]])
+        self.assertEqual(checked['fixture_counterexample_execution']['rows'], [[5]])
+        with self.assertRaisesRegex(ValueError, 'does not distinguish.*fixture'):
+            validate_candidates([{**case, 'fixture': [{**case['fixture'][0], 'rows': [[5]]}]}],
+                                self.context, service)
+        self.assertEqual(service.query('demo', 'SELECT COUNT(*) FROM items')['rows'], [[4]])
+
+    async def test_range_fixture_checks_witnesses_and_unfiltered_output(self):
+        service = DatabaseService(self.data)
+        case = {**self.case, 'question': 'Return the amounts from 10 through 20 inclusive.',
+                'reference_sql': 'SELECT amount FROM items WHERE /* range:start */ amount BETWEEN 10 AND 20 /* range:end */',
+                'counterexample_sql': 'SELECT amount FROM items WHERE amount > 10 AND amount <= 20',
+                'range_check': {'lower': 10, 'upper': 20, 'values_sql': 'SELECT amount FROM items'},
+                'fixture': [{'table': 'items', 'columns': ['category', 'amount'],
+                             'rows': [['inside', 9], ['edge', 10], ['inside', 15], ['inside', 20], ['inside', 21]]}]}
+        checked, = validate_candidates([case], self.context, service)
+        self.assertEqual(checked['range_coverage'], dict(below_lower=1, at_lower=1, inside=1, at_upper=1, above_upper=1))
+        self.assertEqual(checked['unfiltered_fixture_execution']['rows'], [[9], [10], [15], [20], [21]])
+
+        entry = case['fixture'][0]
+        for index, label in enumerate(checked['range_coverage']):
+            incomplete = [{**entry, 'rows': entry['rows'][:index] + entry['rows'][index+1:]}]
+            with self.subTest(missing=label), self.assertRaisesRegex(ValueError, label):
+                service.check_range(case['db'], case['reference_sql'], incomplete, case['range_check'])
+        with self.assertRaisesRegex(ValueError, 'without the range filter still matches'):
+            validate_candidates([{**case, 'reference_sql': case['reference_sql'].replace('SELECT amount', 'SELECT DISTINCT category'),
+                                  'counterexample_sql': case['counterexample_sql'].replace('SELECT amount', 'SELECT DISTINCT category')}],
+                                self.context, service)
+
     async def test_source_gate_hashes_and_evidence(self):
         path = self.opt / 'report.json'
         report = json.loads(path.read_text())
@@ -111,10 +149,18 @@ const unknown = await call('get_schema',{db:'outside'});
 const write = await call('execute_sql',{db:'demo',sql:'DELETE FROM items'});
 const equal = await call('add_case',{...c,counterexample_sql:c.reference_sql});
 const parent = await call('add_case',{...c,parent_failure_ids:['holdout']});
-const [ok, duplicate] = await Promise.all([call('add_case',c),call('add_case',c)]);
+const fixtureCase = {...c, question:'Return all amounts from 4 through 6 inclusive.',
+  reference_sql:'SELECT amount FROM items WHERE /* range:start */ amount BETWEEN 4 AND 6 /* range:end */',
+  counterexample_sql:'SELECT amount FROM items WHERE amount > 4 AND amount <= 6',
+  fixture:[{table:'items',columns:['amount'],rows:[[3],[4],[5],[6],[7]]}],
+  range_check:{lower:4,upper:6,values_sql:'SELECT amount FROM items'}};
+const noOutside = await call('add_case', {...fixtureCase,
+  fixture:[{table:'items',columns:['amount'],rows:[[4],[5],[6]]}]});
+const probe = await call('execute_sql', {db:c.db,sql:fixtureCase.reference_sql,fixture:fixtureCase.fixture});
+const [ok, duplicate] = await Promise.all([call('add_case',fixtureCase),call('add_case',fixtureCase)]);
 const done = await call('finish_generation',{});
 const late = await call('execute_sql',{db:'demo',sql:'SELECT 1'});
-console.log(JSON.stringify({early,unknown,write,equal,parent,ok,duplicate,done,late}));
+console.log(JSON.stringify({early,unknown,write,equal,parent,noOutside,probe,ok,duplicate,done,late}));
 '''
         process = await asyncio.create_subprocess_exec(
             str(ROOT / 'node_modules/node/bin/node'), '--input-type=module', '-e', script,
@@ -126,6 +172,10 @@ console.log(JSON.stringify({early,unknown,write,equal,parent,ok,duplicate,done,l
         for name in ('early', 'unknown', 'write', 'equal', 'parent', 'duplicate', 'late'):
             self.assertTrue(result[name]['isError'], name)
         self.assertFalse(result['ok']['isError'])
+        self.assertIn('below_lower, above_upper', result['noOutside']['details']['error'])
+        self.assertEqual(result['probe']['details']['rows'], [[4], [5], [6]])
+        self.assertEqual(result['ok']['details']['fixture_result']['counterexample_rows'], 2)
+        self.assertEqual(result['ok']['details']['fixture_result']['range_coverage']['inside'], 1)
         self.assertTrue(result['done']['terminate'])
         validate_candidates(json.loads((self.root / 'candidates.json').read_text()), context, DatabaseService(self.data))
 

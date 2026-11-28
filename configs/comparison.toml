@@ -1,3 +1,4 @@
+dataset_percentages = [5, 25, 50, 75, 100]
 arms = ["static", "dynamic"]
 split_seeds = [42, 43, 44]
 replicates = 3

@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -15,29 +14,19 @@ from uuid import uuid4
 from sql_evolution.accounting import token_breakdown
 from sql_evolution.agent import run_sample, task_message, validate_sql_context
 from sql_evolution.artifacts import load_version, version_hash
+from sql_evolution.evaluation import FIXTURE_METRIC, SYNTHETIC_METRIC, compare_rows
 from sql_evolution.generator import generate
 from sql_evolution.optimizer import optimize
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA
 from sql_evolution.tracing import session_id
 
-SYNTHETIC_METRIC = "synthetic-whole-row-multiset-v1"
-
-
-def compare_rows(pred: dict, gold: dict) -> bool:
-    """Strict column positions, NULLs and duplicate rows; ignore row order/aliases."""
-    if pred['truncated'] or gold['truncated']:
-        raise ValueError('Truncated results cannot be scored')
-    rows = lambda r: Counter(json.dumps(row, ensure_ascii=False) for row in r['rows'])
-    return len(pred['columns']) == len(gold['columns']) and rows(pred) == rows(gold)
-
-
 async def run_synthetic(generation_dir: Path, *, agent_version: dict,
                         output_dir: Path, data_dir: Path = DEFAULT_DATA,
                         service_url: str = 'http://127.0.0.1:8000',
                         max_tool_calls: int = 100, max_turns: int = 100,
                         langfuse: bool = False) -> dict:
-    """Provisional scoring; only tasks, never reference metadata, enter solver context."""
+    """Provisional scoring with per-task database binding and private reference SQL."""
     tasks = json.loads((generation_dir / 'tasks.json').read_text())
     references = json.loads((generation_dir / 'references.json').read_text())
     by_id = {c['instance_id']: c for c in references}
@@ -50,40 +39,52 @@ async def run_synthetic(generation_dir: Path, *, agent_version: dict,
         if hashlib.sha256(service.paths[db].read_bytes()).hexdigest() != digest:
             raise ValueError('Synthetic database hash mismatch')
     # Execute references before spending solver tokens, independently of saved results.
-    gold = {}
+    gold, sql_contexts = {}, {}
+    metrics = set()
     for task in tasks:
         if set(task) != {'instance_id', 'db', 'question'}:
             raise ValueError('Solver tasks may contain only ID, database and question')
         ref = by_id[task['instance_id']]
         if task['db'] != ref['db'] or task['question'] != ref['question']:
             raise ValueError('Synthetic reference does not match task')
-        gold[task['instance_id']] = service.query(task['db'], ref['reference_sql'], 1000, 10)
-        if gold[task['instance_id']]['truncated']:
+        task_id = task['instance_id']
+        fixture = ref.get('fixture')
+        gold[task_id] = service.query(task['db'], ref['reference_sql'], 1000, 10, fixture=fixture)
+        metrics.add(FIXTURE_METRIC if fixture is not None else SYNTHETIC_METRIC)
+        if gold[task_id]['truncated']:
             raise ValueError('Truncated reference cannot be scored')
-        validate_sql_context({'db': task['db'], 'url': service_url,
-                              'max_tool_calls': max_tool_calls, 'max_turns': max_turns})
+        sql_context = dict(db=task['db'], url=service_url, max_tool_calls=max_tool_calls, max_turns=max_turns)
+        if fixture is not None:
+            sql_context['fixture'] = fixture
+        validate_sql_context(sql_context)
+        sql_contexts[task_id] = sql_context
     output_dir.mkdir(parents=True, exist_ok=False)
     (output_dir / 'tasks.json').write_text(json.dumps(tasks, ensure_ascii=False, indent=2))
     (output_dir / 'agent-version.json').write_text(json.dumps(agent_version, ensure_ascii=False, indent=2))
+    metric = next(iter(metrics)) if len(metrics) == 1 else 'mixed-synthetic-metrics'
     (output_dir / 'manifest.json').write_text(json.dumps({
-        'generation_dir': str(generation_dir.resolve()), 'metric': SYNTHETIC_METRIC,
+        'generation_dir': str(generation_dir.resolve()), 'metric': metric,
         'agent_version_sha256': version_hash(agent_version), 'database_sha256': context['database_sha256'],
         'max_tool_calls': max_tool_calls, 'max_turns': max_turns, 'sql_service': service_url,
         'semantic_status': 'provisional_generated_references'}, indent=2))
     started = time.monotonic()
     records = []
-    summary = {'batch_dir': str(output_dir), 'metric': SYNTHETIC_METRIC,
+    summary = {'batch_dir': str(output_dir), 'metric': metric,
                'semantic_status': 'provisional_generated_references', 'selected': len(tasks)}
     try:
         for task in tasks:
             task_id = task['instance_id']
             print(f"Synthetic {task_id}", flush=True)
             directory = output_dir / task_id
-            message = task_message(task, data_dir) + f'\n\nBudget: {max_tool_calls} tool calls, {max_turns} assistant turns.'
-            record = {'instance_id': task_id, 'score': None, 'status': 'evaluation_error'}
+            sql_context = sql_contexts[task_id]
+            fixture = sql_context.get('fixture')
+            message = task_message(task, data_dir, synthetic_database=fixture is not None)
+            message += f'\n\nBudget: {max_tool_calls} tool calls, {max_turns} assistant turns.'
+            record = {'instance_id': task_id, 'score': None, 'status': 'evaluation_error',
+                      'metric': FIXTURE_METRIC if fixture is not None else SYNTHETIC_METRIC}
             try:
                 result = await run_role('agent', message, run_dir=directory,
-                    sql_context={'db': task['db'], 'url': service_url, 'max_tool_calls': max_tool_calls, 'max_turns': max_turns},
+                    sql_context=sql_context,
                     agent_version=agent_version, langfuse=langfuse)
                 record.update(usage=result.get('usage', {}), turns=result.get('turns'), tool_calls=result.get('tool_calls'))
             except (ValueError, RuntimeError, OSError, TimeoutError) as exc:
@@ -93,8 +94,12 @@ async def run_synthetic(generation_dir: Path, *, agent_version: dict,
                 record.update(score=0, status='missing_submission', error=str(exc) or type(exc).__name__)
             else:
                 try:
-                    predicted = service.query(task['db'], result['answer'], 1000, 10)
-                    matched = compare_rows(predicted, gold[task_id])
+                    predicted = service.query(task['db'], result['answer'], 1000, 10, fixture=fixture)
+                    if fixture is None:
+                        matched = compare_rows(predicted, gold[task_id])
+                    else:
+                        matched = not predicted['truncated'] and compare_rows(predicted, gold[task_id])
+                        record['dataset_matches'] = {'fixture': matched}
                     record.update(score=int(matched), status='correct' if matched else 'incorrect')
                 except sqlite3.Error as exc:
                     record.update(score=0, status='execution_error', error=str(exc))

@@ -30,20 +30,26 @@ export default function (pi) {
       }
       const timeout = AbortSignal.timeout(12000);
       const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      const url = tool === "get_schema"
-        ? `${config.url}/schema?db=${encodeURIComponent(config.db)}` : `${config.url}/query`;
+      const schema = tool === "get_schema";
+      const url = schema && !config.fixture
+        ? `${config.url}/schema?db=${encodeURIComponent(config.db)}`
+        : `${config.url}/${schema ? "schema" : "query"}`;
       const options = { signal: requestSignal };
-      if (tool !== "get_schema") {
+      if (!schema || config.fixture) {
         options.method = "POST";
         options.headers = { "Content-Type": "application/json" };
-        options.body = JSON.stringify({ db: config.db, sql: params.sql,
-          max_rows: tool === "submit_sql" ? 1 : (params.max_rows ?? 50),
-          timeout_seconds: 10 });
+        const body = { db: config.db, fixture: config.fixture };
+        if (!schema) Object.assign(body, { sql: params.sql,
+          max_rows: tool === "submit_sql" ? 1 : (params.max_rows ?? 50), timeout_seconds: 10 });
+        options.body = JSON.stringify(body);
       }
       if (tool !== "get_schema") sqlRequests++;
       const response = await fetch(url, options);
       result = await response.json();
       if (!response.ok) throw new Error(result.error ?? `SQL service HTTP ${response.status}`);
+      if (config.fixture && result.dataset !== "fixture") {
+        throw new Error("SQL service did not use the assigned synthetic database.");
+      }
       if (tool === "submit_sql") {
         writeFileSync(join(dir, "final.sql"), params.sql + "\n");
         writeFileSync(join(dir, "submission.json"), JSON.stringify({

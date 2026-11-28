@@ -34,28 +34,58 @@ For each new task:
    Vary SQL structure or semantics, not only names, constants or wording. Across
    the set cover nearby generalization, boundary conditions and interactions with
    another SQL concept where the available data supports them.
-4. Write reference_sql and a plausible counterexample_sql representing the
-   hypothesized mistake. Both must execute, fit 1000 rows, and produce different
-   results on the actual database; reference output must be nonempty. Preserve
-   NULLs, duplicates and whole-row relationships. Do not use SELECT constants,
-   irrelevant extra columns, syntax errors or arbitrary wrong predicates merely
-   to satisfy the difference check. If a useful edge case is absent in the data,
-   choose another case; you cannot modify databases.
+4. Write reference_sql and counterexample_sql. Start from the reference and change
+   one SQL decision that represents the hypothesized mistake, such as an inclusive
+   boundary, join type, grouping key, NULL handling, or duplicate elimination.
+   Design a small fixture that makes this mutation change the returned rows.
+   Include the boundary rows and any supporting rows needed to satisfy joins and
+   schema constraints. For example, an inclusive threshold needs a row exactly at
+   the threshold, and an outer join needs a parent row with no matching child.
+   Use existing ordinary tables and columns. A fixture entry has the form
+   {"table":"items","columns":["id","amount"],"rows":[[1,10],[2,null]]}.
+   Supply 1–8 entries and at most 64 rows in total. Unspecified tables are empty.
+   SQLite materializes the fixture in memory using the original schema and checks
+   its declared constraints. The development database stays read-only.
+   Both queries must execute on the development database and the fixture and
+   return at most 1000 rows each. They must differ on the fixture, even when they
+   coincide on the development database. Omit the fixture only when existing rows
+   already distinguish the queries and the reference result there is nonempty.
+   Preserve NULLs, duplicates and whole-row relationships. Avoid SELECT constants,
+   unrelated output columns, syntax errors and arbitrary wrong predicates.
+   For every task that filters by a two-sided range, a fixture is required.
+   Include rows below the lower bound, exactly at the lower bound, strictly
+   inside, exactly at the upper bound, and above the upper bound. Use useful
+   result columns or groups so admitting the outside rows changes the final
+   result. For example, for amounts from 10 to 20, use 9, 10, 15, 20 and 21.
+   Choose a range with feasible rows for all five positions.
+   In reference_sql enclose the complete range predicate in SQL comments
+   `/* range:start */` and `/* range:end */`, leaving other filters outside
+   the marked segment. Supply range_check with lower, upper and values_sql.
+   values_sql must select one column of comparable values from the rows eligible
+   before the range filter, preserving other filters and joins. Use the same
+   normalized expression as in the predicate. Use numeric bounds for numbers
+   and chronological ISO bounds for dates. Read the values from the fixture;
+   do not hardcode them. add_case checks all five positions and replaces the
+   marked predicate with TRUE. It rejects the case if the resulting SQL still
+   matches the reference.
 5. Make output columns, tie handling, ordering, NULL policy, units and time
    boundaries explicit when material. Request one unambiguous result table and
    ensure the reference returns exactly its requested columns and population.
    Do not invent domain explanations for observed encodings; describe the literal
    format or supplied documentation only. Every date MIN/MAX must use chronological
    ordering, and joins of per-group summaries must preserve the group key.
-   Avoid random/time-dependent SQL and
-   underspecified LIMIT. Explain how the reference answers the question and why
-   the counterexample is a realistic failure, citing the targeted change.
+   Avoid random/time-dependent SQL and underspecified LIMIT. Write the question
+   so the same rules apply to both datasets. Avoid facts that hold only for the
+   current rows. Explain why the mutation is realistic and which fixture rows
+   expose it, citing the targeted change.
 6. Call add_case with question, db, reference_sql, counterexample_sql,
    parent_failure_ids, targeted_change, failure_hypothesis, reference_explanation,
-   and difficulty (easy/medium/hard). Revise rejected candidates using feedback.
+   difficulty (easy/medium/hard), fixture when designed, and range_check for
+   two-sided range tasks. Revise rejected
+   candidates using feedback.
 
 Do not duplicate source questions or make superficial paraphrases. Do not expose
-reference SQL, the failure hypothesis, or optimizer instructions inside the
+reference SQL, fixture rows, the failure hypothesis, or optimizer instructions inside the
 solver-facing question. Never request benchmark gold, holdout tasks or filesystem
 access. Execution checks prove only executability and a distinguishing data
 example; semantic correctness requires independent review.

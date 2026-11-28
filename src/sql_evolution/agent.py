@@ -26,6 +26,8 @@ def validate_sql_context(context: dict) -> None:
         raise ValueError("SQL service URL must be a local HTTP origin")
     if not isinstance(context.get("db"), str) or not context["db"]:
         raise ValueError("An assigned database is required")
+    if "fixture" in context and (not isinstance(context["fixture"], list) or not context["fixture"]):
+        raise ValueError("The assigned synthetic database must contain a fixture")
     for key in ("max_tool_calls", "max_turns"):
         if type(context.get(key)) is not int or not 1 <= context[key] <= 100:
             raise ValueError(f"{key} must be between 1 and 100")
@@ -49,10 +51,12 @@ def select_tasks(data_dir: Path, *, limit: int | None = 5,
     return random.Random(seed).sample(local, limit)
 
 
-def task_message(task: dict, data_dir: Path) -> str:
+def task_message(task: dict, data_dir: Path, *, synthetic_database: bool = False) -> str:
     """Only task-provided information, never gold SQL, result tables or oracle tables."""
     parts = [f"Task ID: {task['instance_id']}", "Dialect: SQLite",
              f"Assigned database: {task['db']}", f"Question: {task['question']}"]
+    if synthetic_database:
+        parts.append("Your SQL tools use the synthetic database assigned to this question.")
     if task.get("external_knowledge"):
         doc_dir = (data_dir / "resource/documents").resolve()
         doc = (doc_dir / task["external_knowledge"]).resolve()

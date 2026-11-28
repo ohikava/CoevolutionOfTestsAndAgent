@@ -1,7 +1,7 @@
 """Fixed-horizon paired experiment. All training precedes all holdout access."""
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 import difflib
 import fcntl
 import hashlib
@@ -20,12 +20,12 @@ import tomllib
 from uuid import uuid4
 from urllib.request import urlopen
 
-from sql_evolution.accounting import collect, totals
+from sql_evolution.accounting import collect, execution_record, totals
 from sql_evolution.agent import select_tasks, task_message
 from sql_evolution.artifacts import current_version, load_version, version_hash
 from sql_evolution.batch import run_batch
 from sql_evolution.datasets import digest, make_gepa_split, make_split, persist_snapshot, read, save, snapshot
-from sql_evolution.evaluation import Evaluator
+from sql_evolution.evaluation import Evaluator, is_solver_submission_failure
 from sql_evolution.generator import DatabaseChangedError, admission_id, question_key, validate_candidates
 from sql_evolution.optimizer import build_context, compare_evaluations
 from sql_evolution.pi import ROOT, run_role
@@ -335,6 +335,7 @@ class Experiment:
         self.role_runner = role_runner
         self.langfuse = langfuse
         self.state = read(self.root/'state.json')
+        self._ledger = None
         from sql_evolution.retries import RateLimitGate
         self.rate_limit_gate = RateLimitGate()
         self.model_slots = (asyncio.Semaphore(self.cfg.get('max_concurrent_model_calls', GEPA_MODEL_CONCURRENCY))
@@ -365,6 +366,15 @@ class Experiment:
 
     def commit(self):
         save(self.root/'state.json', self.state)
+
+    def ledger(self):
+        """Reconcile prior attempts once on restart, then index completed attempts in memory."""
+        if self._ledger is None:
+            self._ledger = {r['execution_id']: r for r in collect(self.root, publish=False)}
+        return self._ledger
+
+    def publish_ledger(self):
+        save(self.root/'ledger.json', sorted(self.ledger().values(), key=lambda r: r['artifact_path']))
 
     @property
     def resilient(self):
@@ -476,6 +486,7 @@ class Experiment:
                 await asyncio.sleep(pause)
 
     async def _execute_attempt(self, role, message, directory, *, metadata, **kwargs):
+        ledger = self.ledger() if self.cfg['arms'] != GEPA_ARMS else None
         directory.mkdir(parents=True, exist_ok=True)
         done = directory/'completed.json'
         if done.exists():
@@ -497,6 +508,8 @@ class Experiment:
                             (prior/p.name).write_bytes(p.read_bytes())
                     save(prior/'result.json',recovered)
                     save(done,{'result':recovered,'execution_dir':str(prior)})
+                    if ledger is not None:
+                        ledger[recovered['execution_id']] = execution_record(prior, read(prior/'execution.json'))
                     return recovered,prior
         attempt = len(attempts)+1
         target = directory/f'attempt-{attempt:04d}'
@@ -535,7 +548,7 @@ class Experiment:
                 if (runtime_dir/name).exists():
                     (target/name).write_bytes((runtime_dir/name).read_bytes())
             # Only explicit solver budget/missing-submission failures are scored zero.
-            if role == 'agent' and any(s in str(exc).lower() for s in ('budget exhausted', 'without submitting sql', 'without a text answer')):
+            if role == 'agent' and is_solver_submission_failure(exc):
                 result = read(target/'result.json') if (target/'result.json').exists() else {}
                 result.update(status='solver_failure', error=str(exc), execution_id=execution_id)
                 save(target/'result.json', result)
@@ -547,8 +560,8 @@ class Experiment:
             experiment_context.reset(token)
             meta['duration_seconds'] = time.monotonic()-started
             save(target/'execution.json', meta)
-            if self.cfg['arms'] != GEPA_ARMS:
-                collect(self.root)
+            if ledger is not None:
+                ledger[execution_id] = execution_record(target, meta)
 
     async def batch(self, dataset, version, directory, meta, cached=None):
         from sql_evolution.batch import BatchEvaluationError
@@ -569,9 +582,35 @@ class Experiment:
 
 
     def training_records(self, meta):
-        return [r for r in collect(self.root, publish=False)
+        return [r for r in self.ledger().values()
                 if all(r.get(k) == meta[k] for k in ('split_seed', 'replicate_id', 'arm'))
                 and r.get('phase') != 'checkpoint_holdout']
+
+    async def review_stage(self, stage, payload, directory, meta, stage_errors, parse):
+        message = json.dumps({**payload, 'stage': stage}, ensure_ascii=False)
+        reason = 'Missing reviewer response'
+        for retry in range(self.cfg['reviewer_attempts']):
+            target = directory/f'{stage}-{retry}'
+            try:
+                response, _ = await self.execute('reviewer', message, target,
+                    metadata={**meta, 'phase':'semantic_validation', 'review_stage':stage}, langfuse=self.langfuse)
+            except RoleExecutionError as exc:
+                if not self.resilient:
+                    raise
+                stage_errors.append(self.phase_failure('reviewer', exc, target/'failure.json'))
+                reason = 'reviewer_failed: ' + str(exc)
+                continue
+            try:
+                answer = response.get('answer')
+                if not isinstance(answer, str):
+                    raise ValueError('Expected a JSON response')
+                value = json.loads(answer.strip().removeprefix('```json').removesuffix('```'))
+                if not isinstance(value, dict):
+                    raise ValueError('Expected a JSON object')
+                return parse(value)
+            except (ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+                reason = str(exc)
+        raise ValueError(reason)
 
     async def review_candidate(self, candidate, context, directory, meta, service, stage_errors, identities=None):
         """A rejection is repair feedback; provider 403s never become content decisions."""
@@ -585,11 +624,11 @@ class Experiment:
         if path.exists():
             cached = read(path)
             transport_403 = cached.get('reason','').startswith('reviewer_failed:') and forbidden_error(RuntimeError(cached.get('reason','')))
-            if not transport_403:
+            if not transport_403 and cached.get('review_protocol') == 'blind-sql-v1':
                 return cached
-            save(directory/'review-history'/f'{key}-legacy-403.json',cached)
+            save(directory/'review-history'/f'{key}-legacy.json',cached)
         decision = {'question':candidate.get('question','') if isinstance(candidate,dict) else '',
-                    'status':'rejected'}
+                    'status':'rejected', 'review_protocol':'blind-sql-v1'}
         try:
             validation_context = {**context, 'count': 1}
             if identities is not None:
@@ -598,45 +637,45 @@ class Experiment:
                 validation_context['database_sha256'] = {db: hashes[db]} if isinstance(db, str) and db in hashes else {}
             checked = validate_candidates([candidate], validation_context, service)[0]
             decision['stages'] = ['execution_checked']
-            payload = {**candidate,'schema':service.schema(candidate['db'])}
-            for retry in range(self.cfg['reviewer_attempts']):
-                try:
-                    response,_ = await self.execute('reviewer',json.dumps(payload,ensure_ascii=False),
-                        directory/f'reviewer-{key}-{retry}',metadata={**meta,'phase':'semantic_validation'},langfuse=self.langfuse)
-                except RoleExecutionError as exc:
-                    if not self.resilient:
-                        raise
-                    stage_errors.append(self.phase_failure('reviewer',exc,directory/f'reviewer-failure-{key}-{retry}.json'))
-                    decision['reason'] = 'reviewer_failed: ' + str(exc)
-                    continue
-                try:
-                    review = json.loads(response['answer'].strip().removeprefix('```json').removesuffix('```'))
-                    if type(review.get('approved')) is not bool or not isinstance(review.get('reason'),str):
-                        raise ValueError('Invalid reviewer decision')
-                    fixture = candidate.get('fixture')
-                    independent = service.query_cases(candidate['db'], review['independent_sql'], fixture)
-                    from sql_evolution.evaluation import compare_cases
-                    reference = [checked['reference_execution']]
-                    if fixture is not None:
-                        reference.append(checked['fixture_reference_execution'])
-                    matches = all(compare_cases(independent, reference))
-                    replayed = service.query_cases(candidate['db'], candidate['reference_sql'], fixture)
-                    stable = all(compare_cases(replayed, reference))
-                    approved = review['approved'] and matches and stable
-                    codes = ([] if review['approved'] else ['reviewer_rejected'])
-                    if not matches:
-                        codes.append('independent_sql_result_mismatch')
-                    if not stable:
-                        codes.append('unstable_reference_execution')
-                    reason = review['reason']
-                    if codes and review['approved']:
-                        reason = ', '.join(codes) + '; reviewer explanation: ' + reason
-                    decision.update(status='admitted' if approved else 'rejected',review=review,reason=reason,
-                        independent_result_matches_reference=matches,reference_execution_stable=stable,
-                        rejection_codes=codes,stages=['execution_checked','semantic_checked'])
-                    break
-                except (ValueError,KeyError,TypeError,sqlite3.Error) as exc:
-                    decision['reason'] = str(exc)
+            fixture = candidate.get('fixture')
+            schema = service.schema(candidate['db'])
+            review_dir = directory/f'reviewer-{key}'
+
+            def solve(value):
+                sql = value.get('independent_sql')
+                if not isinstance(sql, str) or not sql.strip():
+                    raise ValueError('Expected nonempty independent_sql')
+                return sql, service.query_cases(candidate['db'], sql, fixture)
+
+            def critique(value):
+                if type(value.get('approved')) is not bool or not isinstance(value.get('reason'), str):
+                    raise ValueError('Expected approved and reason')
+                return {'approved': value['approved'], 'reason': value['reason']}
+
+            independent_sql, independent = await self.review_stage('solve', {
+                'question': candidate['question'], 'db': candidate['db'], 'schema': schema,
+            }, review_dir, meta, stage_errors, solve)
+            review = await self.review_stage('critique', {**candidate, 'schema':schema},
+                                            review_dir, meta, stage_errors, critique)
+            review['independent_sql'] = independent_sql
+            from sql_evolution.evaluation import compare_cases
+            reference = [checked['reference_execution']]
+            if fixture is not None:
+                reference.append(checked['fixture_reference_execution'])
+            matches = all(compare_cases(independent, reference))
+            replayed = service.query_cases(candidate['db'], candidate['reference_sql'], fixture)
+            stable = all(compare_cases(replayed, reference))
+            codes = [] if review['approved'] else ['reviewer_rejected']
+            if not matches:
+                codes.append('independent_sql_result_mismatch')
+            if not stable:
+                codes.append('unstable_reference_execution')
+            reason = review['reason']
+            if codes and review['approved']:
+                reason = ', '.join(codes) + '; reviewer explanation: ' + reason
+            decision.update(status='rejected' if codes else 'admitted', review=review, reason=reason,
+                independent_result_matches_reference=matches, reference_execution_stable=stable,
+                rejection_codes=codes, stages=['execution_checked','semantic_checked'])
         except (ValueError,KeyError,TypeError,sqlite3.Error) as exc:
             if identities is not None and isinstance(exc, DatabaseChangedError):
                 raise
@@ -665,7 +704,11 @@ class Experiment:
             own_questions.add(own_key)
             existing = [q for q in context['existing_questions']
                         if question_key(q) not in own_questions or question_key(q) in fixed_questions]
-            feedback = {'rejected_candidate':candidate,'rejection':decision,'repair_attempt':attempt+1,
+            rejection = {k: decision[k] for k in ('question','status','reason','rejection_codes',
+                         'independent_result_matches_reference','reference_execution_stable') if k in decision}
+            if 'review' in decision:
+                rejection['review'] = {k: decision['review'][k] for k in ('approved','reason')}
+            feedback = {'rejected_candidate':candidate,'rejection':rejection,'repair_attempt':attempt+1,
                 'instruction':'Correct the concrete defects in the question, reference SQL, counterexample, fixture, or range check. '
                     'Preserve the intended skill and allowed parent database. You may retain the question text '
                     'if only SQL is wrong. Address inconsistent reviewer feedback explicitly; admission still '
@@ -751,7 +794,21 @@ class Experiment:
             identities = dict.fromkeys([*dataset['provenance'], *reserved_ids])
             identities.update({i: digest(ref) for i, ref in dataset['references'].items()})
         context['existing_questions'] += [h['question'] for h in history]
-        context['rejection_history'] = history
+        def history_item(item):
+            # Archived reviewer explanations can quote the solution. Only the current
+            # author's repair receives that critique. Prior generations supply lineage.
+            prior = {'question': item['question']}
+            if item.get('status') in ('admitted', 'rejected'):
+                prior['status'] = item['status']
+            if isinstance(item.get('event_id'), str):
+                prior['event_id'] = item['event_id']
+            if 'outcome' in item:
+                prior['outcome'] = 'admitted' if item['outcome'] == 'admitted' else 'rejected'
+            if isinstance(item.get('rejection_codes'), list):
+                prior['rejection_codes'] = [c for c in item['rejection_codes'] if c in
+                    ('reviewer_rejected','independent_sql_result_mismatch','unstable_reference_execution')]
+            return prior
+        context['rejection_history'] = [history_item(item) for item in history]
         admitted, rejected, stage_errors = [], [], []
         seen = {question_key(q) for q in context['existing_questions']}
         for attempt in range(self.cfg['generation_attempts']):
@@ -828,6 +885,7 @@ class Experiment:
                     event_questions.append(question)
                     context['existing_questions'].append(question)
                 history.append(decision)
+                context['rejection_history'].append(history_item(decision))
             if len(admitted) >= self.cfg['generated_per_iteration']:
                 break
         value = {'admitted':admitted, 'rejected':rejected, 'generated':len(admitted)+len(rejected),
@@ -863,12 +921,14 @@ class Experiment:
                 checkpoint = dict(iteration=0, version=version, dataset=dataset, batch=str(batch), score=score,
                     training=training, iteration_cost=training, update_status='initial', optimizer_calls=0, applied=0, unchanged=0)
                 save(cp_path, checkpoint)
+                self.publish_ledger()
             optimizer_calls = applied = unchanged = 0
             for iteration in range(1,self.cfg['max_iterations']+1):
                 path = root/'checkpoints'/f'{iteration}.json'
                 if path.exists():
                     checkpoint = read(path)
                     version, dataset, batch = checkpoint['version'], checkpoint['dataset'], Path(checkpoint['batch'])
+                    score = checkpoint['score']
                     records = [json.loads(x) for x in (batch/'evaluation.jsonl').read_text().splitlines()]
                     optimizer_calls, applied, unchanged = (checkpoint[k] for k in ('optimizer_calls','applied','unchanged'))
                     continue
@@ -954,6 +1014,7 @@ class Experiment:
                     training=totals(training), iteration_cost=totals([r for r in training if r.get('iteration') == iteration]),
                     optimizer_calls=optimizer_calls, applied=applied, unchanged=unchanged)
                 save(path, checkpoint)
+                self.publish_ledger()
                 from sql_evolution.tracing import enqueue_event
                 event={k:v for k,v in checkpoint.items() if k not in ('version','dataset')}
                 event['agent_hash']=version_hash(version)
@@ -992,6 +1053,12 @@ class Experiment:
         if self.cfg['arms'] == GEPA_ARMS:
             from sql_evolution.gepa_experiment import run_comparison
             return await run_comparison(self, service_url)
+        try:
+            return await self.run_fixed_horizon(service_url)
+        finally:
+            self.publish_ledger()
+
+    async def run_fixed_horizon(self, service_url):
         splits = read(self.root/'split.json')
         settings_path = self.root/'execution-settings.json'
         settings = read(settings_path) if settings_path.exists() else []
@@ -1041,9 +1108,10 @@ class Experiment:
                             meta=dict(split_seed=split['seed'],replicate_id=replicate,arm=arm,iteration=iteration,
                                 checkpoint_iteration=iteration,phase='checkpoint_holdout',split_hash=split['sha256'])
                             records,score=await self.batch(holdout,cp['version'],root/'holdout'/f'batch-{iteration}',meta)
-                            cost=totals([r for r in collect(self.root) if all(r.get(k)==v for k,v in meta.items())])
+                            cost=totals([r for r in self.ledger().values() if all(r.get(k)==v for k,v in meta.items())])
                             save(target,dict(**meta,agent_hash=version_hash(cp['version']),score=score,records=records,
                                 training=cp['training'],holdout_cost=cost))
+                            self.publish_ledger()
                     outcomes = await asyncio.gather(*(evaluate_arm(arm) for arm in self.cfg['arms']),
                                                     return_exceptions=True)
                     for outcome in outcomes:
@@ -1101,24 +1169,59 @@ def prepare_sizes(directory, cfg, data_dir, source):
         staged.rename(directory)
 
 
-async def run_sizes(directory, cfg, args):
-    rows = []
+async def run_traced_size(child, args):
+    # The SDK caches its span exporter by public key for the process lifetime.
+    command = [sys.executable, '-m', 'sql_evolution.experiment', '--resume', str(child), '--langfuse']
+    if args.upgrade_runner:
+        command.append('--upgrade-runner')
+    for flag in ('static_workers', 'dynamic_workers', 'service_url'):
+        value = getattr(args, flag)
+        if value is not None:
+            command.extend(['--' + flag.replace('_', '-'), str(value)])
+    process = await asyncio.create_subprocess_exec(*command)
+    try:
+        status = await process.wait()
+    except asyncio.CancelledError:
+        if process.returncode is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+        raise
+    if status:
+        raise RuntimeError(f'Trainer for {child.name} exited with status {status}')
+
+
+@contextmanager
+def runner_lock(directory):
     with (directory/'runner.lock').open('a') as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('Another runner owns this experiment')
+        yield
+
+
+async def run_sizes(directory, cfg, args):
+    rows = []
+    with runner_lock(directory):
         for percent in cfg['dataset_percentages']:
             child = size_directory(directory, percent)
             child_cfg = read(child/'config.json')
             expected = {k: v for k, v in cfg.items() if k != 'dataset_percentages'}
             if child_cfg != {**expected, 'dataset_percent': percent}:
                 raise ValueError(f'Size configuration differs: {child}')
-            if args.dry_run or read(child/'state.json')['status'] != 'complete':
-                await run_prepared(child, args)
             if args.dry_run:
+                await run_prepared(child, args)
                 continue
-            row = size_result(child, percent, cfg)
+            if read(child/'state.json')['status'] != 'complete':
+                if args.langfuse:
+                    await run_traced_size(child, args)
+                else:
+                    await run_prepared(child, args)
+            with runner_lock(child):
+                row = size_result(child, percent, cfg)
             rows.append(row)
             save(directory/'size-comparison.json', rows)
 
@@ -1130,6 +1233,13 @@ def size_result(child, percent, cfg):
     splits = read(child/'split.json')
     row = dict(dataset_percent=percent, report=str((child/report_name).relative_to(child.parent)),
                initial_train_sizes={s['seed']: len(s['train_initial' if gepa else 'train']) for s in splits})
+    if 'manual_semantic_audit' in result:
+        from sql_evolution.reporting import audit_counts
+        counts = {**result['manual_semantic_audit'], **audit_counts(child/'semantic-audit.csv')}
+        if counts != result['manual_semantic_audit']:
+            result['manual_semantic_audit'] = counts
+            save(child/report_name, result)
+        row['manual_semantic_audit'] = counts
     if gepa:
         row.update({k: result[k] for k in ('primary_pairs_complete',
                    'primary_delta_accuracy', 'stability_rates') if k in result})
@@ -1152,12 +1262,7 @@ def size_result(child, percent, cfg):
 
 
 async def run_prepared(directory, args):
-    lock=(directory/'runner.lock').open('a')
-    try:
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('Another runner owns this experiment')
+    with runner_lock(directory):
         if args.upgrade_runner:
             upgrade_runner(directory)
         print(f'Experiment: {directory}', flush=True)
@@ -1190,8 +1295,6 @@ async def run_prepared(directory, args):
                 # Context exit only flushes traces to the LOCAL spool. No network join here.
                 logging_content.reset(content)
                 shared_client.reset(token)
-    finally:
-        lock.close()
 
 
 def main():

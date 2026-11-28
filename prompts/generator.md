@@ -60,14 +60,12 @@ For each new task:
    Choose a range with feasible rows for all five positions.
    In reference_sql enclose the complete range predicate in SQL comments
    `/* range:start */` and `/* range:end */`, leaving other filters outside
-   the marked segment. Supply range_check with lower, upper and values_sql.
-   values_sql must select one column of comparable values from the rows eligible
-   before the range filter, preserving other filters and joins. Use the same
-   normalized expression as in the predicate. Use numeric bounds for numbers
-   and chronological ISO bounds for dates. Read the values from the fixture;
-   do not hardcode them. add_case checks all five positions and replaces the
-   marked predicate with TRUE. It rejects the case if the resulting SQL still
-   matches the reference.
+   the marked segment. Supply range_check with lower and upper. Use numeric
+   bounds for numbers and chronological ISO bounds for dates. The runner
+   reads the measured expression and its bounds from reference_sql and counts
+   eligible fixture rows after applying the other filters and joins. It also
+   replaces the marked predicate with TRUE and rejects a case if the result
+   still matches the reference. Include one checked range per candidate.
 5. Make output columns, tie handling, ordering, NULL policy, units and time
    boundaries explicit when material. Request one unambiguous result table and
    ensure the reference returns exactly its requested columns and population.

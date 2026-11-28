@@ -13,12 +13,12 @@ import sqlite3
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from sql_evolution.range_validation import require_no_range, witness_query
+
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA = ROOT / "data/spider2/spider2-lite"
 MAX_BODY = 65536
 MAX_FIXTURE_ROWS = 64
-RANGE_START = "/* range:start */"
-RANGE_END = "/* range:end */"
 
 
 def quote_identifier(name):
@@ -149,13 +149,26 @@ class DatabaseService:
             results.append(self.query(name, sql, 1000, 10, fixture=fixture))
         return results
 
+    def range_schema(self, name):
+        """Resolve aliases and qualified columns using the assigned SQLite schema."""
+        schema = {}
+        with closing(self.connect(name)) as conn:
+            for table, column in conn.execute(
+                "SELECT m.name, p.name FROM sqlite_schema m JOIN pragma_table_xinfo(m.name) p "
+                "WHERE m.type IN ('table', 'view') AND m.name NOT GLOB 'sqlite_*'"
+            ):
+                schema.setdefault(table, {})[column] = "UNKNOWN"
+        return schema
+
     def check_range(self, name, sql, fixture, check, *, reference=None):
         """Check boundary coverage and run the reference with its range predicate removed."""
         from sql_evolution.evaluation import compare_rows
 
-        if fixture is None or not isinstance(check, dict) or set(check) != {"lower", "upper", "values_sql"}:
-            raise ValueError("Range checks require a fixture, lower, upper and values_sql")
-        lower, upper, values_sql = check["lower"], check["upper"], check["values_sql"]
+        if (fixture is None or not isinstance(check, dict)
+                or set(check) - {"values_sql"} != {"lower", "upper"}):
+            raise ValueError("Range checks require a fixture and lower and upper bounds")
+        lower, upper = check["lower"], check["upper"]
+        values_sql = check.get("values_sql")
         if all(type(value) in (int, float) for value in (lower, upper)):
             valid = all(-(2**63) <= value < 2**63 if isinstance(value, int) else math.isfinite(value)
                         for value in (lower, upper))
@@ -163,37 +176,46 @@ class DatabaseService:
         else:
             valid = all(isinstance(value, str) and 0 < len(value) <= 1024 for value in (lower, upper))
             affinity = "typeof(range_value) = 'text'"
-        if not valid or not isinstance(values_sql, str) or not values_sql.strip():
-            raise ValueError("Range bounds must be comparable numbers or text, with a nonempty values_sql")
-        if not isinstance(sql, str) or sql.count(RANGE_START) != 1 or sql.count(RANGE_END) != 1:
-            raise ValueError("Mark the range predicate in reference_sql with /* range:start */ and /* range:end */")
-        before, _, rest = sql.partition(RANGE_START)
-        predicate, end, after = rest.partition(RANGE_END)
-        if not end or not predicate.strip():
-            raise ValueError("Range markers must surround a nonempty predicate")
+        if not valid or ("values_sql" in check and (not isinstance(values_sql, str) or not values_sql.strip())):
+            raise ValueError("Range bounds must be comparable numbers or text")
+        witnesses, unfiltered_sql = witness_query(sql, self.range_schema(name))
 
+        categories = f"""
+                   COUNT(*) FILTER (WHERE {affinity} AND range_value < lo),
+                   COUNT(*) FILTER (WHERE {affinity} AND range_value = lo),
+                   COUNT(*) FILTER (WHERE {affinity} AND range_value > lo AND range_value < hi),
+                   COUNT(*) FILTER (WHERE {affinity} AND range_value = hi),
+                   COUNT(*) FILTER (WHERE {affinity} AND range_value > hi)
+        """
         probe = f"""
             WITH range_bounds(lo, hi) AS (VALUES (?, ?)),
-                 range_values(range_value) AS ({values_sql.strip().removesuffix(';')})
-            SELECT lo < hi,
-                   COUNT(*) FILTER (WHERE range_value < lo),
-                   COUNT(*) FILTER (WHERE range_value = lo),
-                   COUNT(*) FILTER (WHERE range_value > lo AND range_value < hi),
-                   COUNT(*) FILTER (WHERE range_value = hi),
-                   COUNT(*) FILTER (WHERE range_value > hi)
-            FROM range_bounds LEFT JOIN range_values ON {affinity}
+                 range_values(range_value, predicate_lo, predicate_hi) AS ({witnesses})
+            SELECT lo < hi, COUNT(*) FILTER (WHERE range_value IS NOT NULL AND
+                   (predicate_lo IS NOT lo OR predicate_hi IS NOT hi)), {categories}
+            FROM range_bounds LEFT JOIN range_values ON TRUE
         """
-        (ordered, *counts), = self.query(name, probe, 1, 10, fixture=fixture,
-                                         parameters=(lower, upper))["rows"]
+        (ordered, different_bounds, *counts), = self.query(name, probe, 1, 10, fixture=fixture,
+                                                           parameters=(lower, upper))["rows"]
         if not ordered:
             raise ValueError("Range lower bound must be strictly below the upper bound")
+        if different_bounds:
+            raise ValueError("Declared range bounds differ from the marked predicate on fixture rows")
         labels = ("below_lower", "at_lower", "inside", "at_upper", "above_upper")
         missing = [label for label, count in zip(labels, counts, strict=True) if not count]
         if missing:
             raise ValueError("Fixture is missing range witnesses: " + ", ".join(missing))
+        if values_sql is not None:
+            legacy_probe = f"""
+                WITH range_bounds(lo, hi) AS (VALUES (?, ?)),
+                     range_values(range_value) AS ({values_sql.strip().removesuffix(';')})
+                SELECT {categories} FROM range_bounds LEFT JOIN range_values ON TRUE
+            """
+            declared, = self.query(name, legacy_probe, 1, 10, fixture=fixture, parameters=(lower, upper))["rows"]
+            if declared != counts:
+                raise ValueError("values_sql coverage differs from the range witnesses in the reference")
         if reference is None:
             reference = self.query(name, sql, 1000, 10, fixture=fixture)
-        unfiltered = self.query(name, before + " (1 = 1) " + after, 1000, 10, fixture=fixture)
+        unfiltered = self.query(name, unfiltered_sql, 1000, 10, fixture=fixture)
         if reference["truncated"] or unfiltered["truncated"]:
             raise ValueError("Reference and SQL without the range filter must both fit 1000 fixture rows")
         if compare_rows(reference, unfiltered):
@@ -255,6 +277,8 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/range-check":
                 result = self.service.check_range(body.get("db"), body.get("sql"), fixture, body.get("range_check"))
             else:
+                if body.get("require_no_range"):
+                    require_no_range(body.get("sql"), self.service.range_schema(body.get("db")))
                 result = self.service.query(body.get("db"), body.get("sql"), body.get("max_rows", 100),
                                             body.get("timeout_seconds", 2), fixture=fixture)
             if fixture is not None:

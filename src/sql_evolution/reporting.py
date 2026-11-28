@@ -82,6 +82,16 @@ def chart(path, series, title, x_key, y_key):
     path.write_text(''.join(parts))
 
 
+def audit_counts(path):
+    rows = []
+    if path.exists():
+        with path.open(newline='') as stream:
+            rows = list(csv.DictReader(stream))
+    return {'sample_size': len(rows),
+            'reviewed': sum(r['manual_decision'] in ('approve', 'reject', 'ambiguous') for r in rows),
+            'disagreements': sum(r['manual_decision'] in ('reject', 'ambiguous') for r in rows)}
+
+
 def report(root):
     cfg=read(root/'config.json')
     splits=read(root/'split.json')
@@ -192,12 +202,7 @@ def report(root):
         random.Random(42).shuffle(candidates)
         count=max(1,(len(candidates)+9)//10)
         write_csv(audit_path,[audit_tasks[i] for i in candidates[:count]])
-    audited=[]
-    if audit_path.exists():
-        with audit_path.open(newline='') as stream:
-            audited=list(csv.DictReader(stream))
-    manual_audit={'sample_size':len(audited),'reviewed':sum(r['manual_decision'] in ('approve','reject','ambiguous') for r in audited),
-        'disagreements':sum(r['manual_decision'] in ('reject','ambiguous') for r in audited),
+    manual_audit={**audit_counts(audit_path),
         'policy':'Deterministic 10% sample (at least one); manual decisions annotate the completed experiment and never alter frozen trajectories.'}
     value={'status':'complete','failure_policy':cfg.get('failure_policy','continue'),
         'has_partial_stages':any(f['degraded_rounds'] for f in finals),'finals':finals,'paired':pairs,'aggregate':aggregate,

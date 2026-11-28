@@ -1,6 +1,5 @@
 """Round-aligned evaluation of frozen GEPA version artifacts."""
 
-import csv
 import random
 
 from sql_evolution.accounting import collect, totals
@@ -8,7 +7,7 @@ from sql_evolution.artifacts import version_hash
 from sql_evolution.datasets import digest, read, save, snapshot
 from sql_evolution.generator import question_key
 from sql_evolution.gepa_experiment import arm_dir, immutable, run_pairs
-from sql_evolution.reporting import chart, paired, stability, write_csv
+from sql_evolution.reporting import audit_counts, chart, paired, stability, write_csv
 
 
 def round_points(versions, completed_rounds):
@@ -249,10 +248,6 @@ def report(experiment, splits, frozen):
         audit_rows.sort(key=lambda r: (r['run_id'], r['instance_id']))
         random.Random(42).shuffle(audit_rows)
         write_csv(audit_path, audit_rows[:(len(audit_rows) + 9) // 10])
-    audit = []
-    if audit_path.exists():
-        with audit_path.open(newline='') as stream:
-            audit = list(csv.DictReader(stream))
     runs = [arm for _, arm in arms.values()]
     cost_deltas = [d['cost_usd'] for d in stability_deltas if d['cost_usd'] is not None]
     result = {'status': 'complete', 'pairs': comparisons, 'arms': runs,
@@ -269,9 +264,7 @@ def report(experiment, splits, frozen):
               'stability_rates': {name: sum(a['stability_status'] == 'established' for a in runs
                                            if a['run_id'].endswith(':' + name)) / len(comparisons)
                                   for name in experiment.cfg['arms']},
-              'manual_semantic_audit': {'sample_size': len(audit),
-                  'reviewed': sum(r['manual_decision'] in ('approve', 'reject', 'ambiguous') for r in audit),
-                  'disagreements': sum(r['manual_decision'] in ('reject', 'ambiguous') for r in audit)}}
+              'manual_semantic_audit': audit_counts(audit_path)}
     save(root/'summary.json', result)
     save(root/'paired-tasks.json', per_task)
     write_csv(root/'paired-tasks.csv', per_task)

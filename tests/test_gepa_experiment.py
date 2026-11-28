@@ -77,8 +77,8 @@ def prepare_fixture(tmp_path):
                 save(run_dir/'candidates.json', [duplicate, rejected, candidate])
                 answer = 'done'
             else:
-                answer = json.dumps(dict(approved='Question rejected' not in message,
-                                         reason='Independent review', independent_sql='SELECT x FROM items'))
+                answer = json.dumps({'independent_sql':'SELECT x FROM items'} if meta['review_stage'] == 'solve' else
+                                    {'approved':'Question rejected' not in message, 'reason':'Semantic critique'})
             return dict(status='completed', answer=answer, usage=usage, run_id=meta['execution_id'])
 
         experiment = lambda: Experiment(root, role_runner=fake)
@@ -322,7 +322,7 @@ class GEPAExperimentTests(unittest.TestCase):
         asyncio.run(experiment().run())
         assert sum(m['arm'] == 'gepa' and m['phase'] != 'checkpoint_holdout' for m, _ in calls) == fixed_train_calls
         assert sum(m['role'] == 'generator' for m, _ in calls) == 1
-        assert sum(m['role'] == 'reviewer' for m, _ in calls) == 2
+        assert sum(m['role'] == 'reviewer' for m, _ in calls) == 4
         admission, = (dynamic/'admissions').glob('*/admission.json')
         task, = read(admission)['admitted']
         trajectory = read(dynamic/'trajectory.json')
@@ -379,6 +379,31 @@ class GEPAExperimentTests(unittest.TestCase):
         assert updated['tool_descriptions']['submit_sql'] == 'Submit final SQL.'
         with self.assertRaises(ValueError):
             decode_candidate({**texts, 'skills': '{"../bad": "yes"}'}, base, 'full')
+
+    def test_metric_budget_only_starts_affordable_complete_rounds(self):
+        for budget, rounds, calls_used in ((2, 0, 1), (11, 0, 1), (12, 1, 12)):
+            with self.subTest(budget=budget):
+                root, _, calls, _, experiment = self.fixture()(
+                    f'max_metric_calls = {budget}\ntraining_only = true\n')
+                result = asyncio.run(experiment().run())
+                for arm in result['arms']:
+                    self.assertEqual(arm['completed_rounds'], rounds)
+                    self.assertEqual(arm['logical_metric_calls'], calls_used)
+                    self.assertEqual(arm['engine_metric_calls'], calls_used)
+                    self.assertEqual(arm['reason'], 'metric_call_limit')
+                before = len(calls)
+                asyncio.run(experiment().run())
+                self.assertEqual(len(calls), before)
+
+    def test_rejects_unaffordable_baseline_before_model_execution(self):
+        root, split, calls, _, experiment = self.fixture()('max_metric_calls = 1\n')
+        runner = experiment()
+        enlarged = {**split, 'valset': split['valset'] + split['holdout'],
+                    'ids': {**split['ids'], 'valset': split['ids']['valset'] + split['ids']['holdout']}}
+        from sql_evolution.gepa_experiment import train_arm
+        with self.assertRaisesRegex(ValueError, 'baseline'):
+            asyncio.run(train_arm(runner, enlarged, runner.manifest['planned_runs'][0]))
+        self.assertEqual(calls, [])
 
     def test_pilot_leaves_holdout_for_main_experiment(self):
         root, _, calls, _, experiment = self.fixture()(

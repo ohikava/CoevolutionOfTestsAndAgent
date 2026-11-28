@@ -33,7 +33,10 @@ def compare_rows(pred: dict, gold: dict) -> bool:
         raise ValueError('Truncated results cannot be scored')
 
     def rows(result):
-        return Counter(json.dumps(row, ensure_ascii=False) for row in result['rows'])
+        # SQLite integers and reals compare numerically. Decode the HTTP blob wrapper
+        # so row keys also keep binary values distinct from their text representation.
+        return Counter(tuple(bytes.fromhex(value['hex']) if isinstance(value, dict) else value
+                             for value in row) for row in result['rows'])
 
     return len(pred['columns']) == len(gold['columns']) and rows(pred) == rows(gold)
 
@@ -87,13 +90,40 @@ def compare_tables(pred: list[list], gold: list[list], condition_cols=None,
     return all(any(matches(column, candidate) for candidate in pred) for column in selected)
 
 
-def summarize(results: list[dict]) -> dict:
+def is_solver_submission_failure(error):
+    """Recognize the runner's explicit budget and missing-submission messages."""
+    message = str(error).strip().lower().removesuffix('.')
+    if message in ('agent finished without submitting sql', 'agent finished without submitting sql via submit_sql',
+                   'pi completed without a text answer'):
+        return True
+    return re.fullmatch(r'(?:(?:sql )?tool(?: call)? |turn )?budget exhausted(?: \(\d+\))?', message) is not None
+
+
+def solver_error_evaluation(task_id, error, metric=METRIC):
+    message = str(error) or type(error).__name__
+    solver_failure = is_solver_submission_failure(error)
+    return dict(instance_id=task_id, metric=metric, error=message,
+                status='missing_submission' if solver_failure else 'evaluation_error',
+                score=0 if solver_failure else None)
+
+
+def batch_solver_errors(run_dir):
+    path = run_dir / 'results.jsonl'
+    if not path.is_file():
+        return {}
+    with path.open() as stream:
+        records = (json.loads(line) for line in stream if line.strip())
+        return {r['instance_id']: r for r in records if r.get('status') == 'error'}
+
+
+def summarize(results: list[dict], *, selected: int | None = None) -> dict:
+    total = len(results) if selected is None else selected
     correct = sum(r["status"] == "correct" for r in results)
-    errors = sum(r["status"] == "evaluation_error" for r in results)
-    return {"metric": METRIC, "total": len(results), "correct": correct,
-            "accuracy": correct / len(results) if results else None,
+    complete = bool(total) and len(results) == total and all(r.get('score') in (0, 1) for r in results)
+    return {"metric": METRIC, "total": total, "correct": correct,
+            "accuracy": correct / total if complete else None,
             "statuses": dict(Counter(r["status"] for r in results)),
-            "correctness_evaluated": bool(results) and errors == 0}
+            "correctness_evaluated": complete}
 
 
 class Evaluator:
@@ -180,6 +210,9 @@ class Evaluator:
         try:
             pred, row_count = self._execute(self.tasks[task_id]["db"], sql)
         except OverflowError as exc:
+            if all(len(table[0]) <= self.max_rows for _, table, _ in references):
+                return dict(result, status="incorrect", score=0,
+                            error="Result has more rows than every gold CSV")
             return dict(result, status="evaluation_error", error=str(exc))
         except (sqlite3.Error, ValueError, TimeoutError) as exc:
             return dict(result, status="execution_error", score=0, error=str(exc))
@@ -196,13 +229,28 @@ def evaluate_run(run_dir: Path, *, data_dir: Path = DEFAULT_DATA,
     """Score every selected task, including missing submissions, into separate files."""
     evaluator = Evaluator(data_dir, timeout_seconds=timeout_seconds, max_rows=max_rows)
     tasks = json.loads((run_dir / "tasks.json").read_text())
+    failures = batch_solver_errors(run_dir)
+    manifest_path = run_dir / 'manifest.json'
+    sample_run = manifest_path.is_file() and 'batch_id' in json.loads(manifest_path.read_text())
     results = []
     for task in tasks:
         task_id = task["instance_id"]
         if task_id not in evaluator.tasks:
             raise ValueError(f"Unknown SQLite task: {task_id}")
         path = run_dir / "submissions" / f"{task_id}.sql"
-        results.append(evaluator.evaluate(task_id, path.read_text() if path.is_file() else None))
+        if path.is_file():
+            results.append(evaluator.evaluate(task_id, path.read_text()))
+            continue
+        outcome = failures.get(task_id)
+        if outcome is None and (result_path := run_dir / task_id / "result.json").is_file():
+            outcome = json.loads(result_path.read_text())
+        if outcome and outcome.get('status') == 'error':
+            results.append(solver_error_evaluation(task_id, outcome.get('error', 'Unknown solver error')))
+        elif sample_run:
+            results.append(dict(instance_id=task_id, metric=METRIC, status='evaluation_error',
+                                score=None, error='No completed solver submission or recorded solver failure'))
+        else:
+            results.append(evaluator.evaluate(task_id, None))
     summary = summarize(results)
     (run_dir / "evaluation.jsonl").write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results))

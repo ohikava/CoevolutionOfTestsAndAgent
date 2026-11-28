@@ -5,12 +5,15 @@ import asyncio
 import difflib
 import json
 from pathlib import Path
+import re
 import sys
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from sql_evolution.accounting import execution_usage, totals
 from sql_evolution.artifacts import load_version, validate_version, version_hash
+from sql_evolution.datasets import safe_id
+from sql_evolution.evaluation import batch_solver_errors, is_solver_submission_failure
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DEFAULT_DATA
 
@@ -26,6 +29,27 @@ def validate_context(context: dict) -> None:
             raise ValueError(f"{key} must be between 2 and 100")
     if not context.get("cases") or not any(c["evaluation"].get("score") == 0 for c in context["cases"]):
         raise ValueError("At least one scored development failure is required")
+
+
+def observation_provenance(origin):
+    """Expose task lineage; retain reviewer answers and repair logs in evaluator artifacts."""
+    if not isinstance(origin, dict) or origin.get('source') not in ('original', 'synthetic'):
+        raise ValueError('Expected original or synthetic task provenance')
+    lineage = {'source': origin['source']}
+    if isinstance(origin.get('parent_failure_ids'), list):
+        try:
+            lineage['parent_failure_ids'] = [safe_id(i) for i in origin['parent_failure_ids']]
+        except ValueError:
+            pass  # Discard malformed optional metadata from legacy snapshots.
+    iteration = origin.get('created_iteration')
+    if type(iteration) is int and iteration >= 0:
+        lineage['created_iteration'] = iteration
+    sha = origin.get('agent_version')
+    if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha):
+        lineage['agent_version'] = sha
+    if origin.get('review_status') == 'admitted':
+        lineage['review_status'] = 'admitted'
+    return lineage
 
 
 def load_observations(batch_dir: Path, *, max_tool_calls: int = 100, max_turns: int = 100) -> dict:
@@ -45,9 +69,9 @@ def load_observations(batch_dir: Path, *, max_tool_calls: int = 100, max_turns: 
     cases = []
     provenance = batch_dir / "provenance.json"
     origins = json.loads(provenance.read_text()) if provenance.exists() else {}
+    failures = batch_solver_errors(batch_dir)
     for task in tasks:
         task_id = task["instance_id"]
-        from sql_evolution.datasets import safe_id
         safe_id(task_id)
         directory = batch_dir / task_id
         snapshot = directory / "agent-version.json"
@@ -62,7 +86,9 @@ def load_observations(batch_dir: Path, *, max_tool_calls: int = 100, max_turns: 
                           "isError": event.get("isError"), "result_excerpt": raw[:8000],
                           "excerpt_truncated": len(raw) > 8000})
         result_path = directory / "result.json"
-        result = json.loads(result_path.read_text()) if result_path.exists() else {}
+        result = failures.get(task_id) or (json.loads(result_path.read_text()) if result_path.exists() else {})
+        if result.get('status') == 'error' and not is_solver_submission_failure(result.get('error', '')):
+            raise ValueError(f'Resolve solver infrastructure error before optimization: {task_id}')
         submission = batch_dir / "submissions" / f"{task_id}.sql"
         evaluation = {k: v for k, v in by_id[task_id].items()
                       if k in ("instance_id", "status", "score", "error", "row_count", "metric", "dataset_matches")}
@@ -72,7 +98,7 @@ def load_observations(batch_dir: Path, *, max_tool_calls: int = 100, max_turns: 
                       "solver_error": result.get("error"),
                       "submitted_sql": submission.read_text() if submission.exists() else None,
                       "trace": trace, "trace_status": "available" if trace_path.exists() else "missing",
-                      "provenance": origins.get(task_id, {"source": "original"})})
+                      "provenance": observation_provenance(origins.get(task_id, {"source": "original"}))})
     return {"version": version, "cases": cases,
             "max_tool_calls": max_tool_calls, "max_turns": max_turns}
 
@@ -90,7 +116,7 @@ def compare_evaluations(before: list[dict], after: list[dict]) -> dict:
         raise ValueError("Gate requires the same unique task IDs")
     valid = all(e.get("score") in (0, 1) for e in before + after)
     fixed = sorted(i for i in old if old[i].get("score") == 0 and new[i].get("score") == 1)
-    regressed = sorted(i for i in old if old[i].get("score") == 1 and new[i].get("score") != 1)
+    regressed = sorted(i for i in old if old[i].get("score") == 1 and new[i].get("score") == 0)
     return {"accepted": valid and bool(fixed) and not regressed,
             "fixed": fixed, "regressed": regressed, "valid_evaluation": valid,
             "before_correct": sum(e.get("score") == 1 for e in before),
@@ -153,7 +179,8 @@ async def optimize(batch_dir: Path, *, data_dir: Path = DEFAULT_DATA,
             output_dir=directory / "validation", agent_version=candidate, langfuse=langfuse)
         gate = compare_evaluations(read_jsonl(batch_dir / "evaluation.jsonl"),
                                    read_jsonl(Path(summary["batch_dir"]) / "evaluation.jsonl"))
-        report.update(gate=gate, status="accepted" if gate["accepted"] else "rejected")
+        status = "accepted" if gate["accepted"] else "rejected"
+        report.update(gate=gate, status=status if gate["valid_evaluation"] else "incomplete")
         return report
     except BaseException as exc:
         report.update(status="error", error=str(exc) or type(exc).__name__)
@@ -174,6 +201,8 @@ def main():
         report = asyncio.run(optimize(args.batch_dir, data_dir=args.data_dir,
             service_url=args.service_url, dry_run=args.dry_run, langfuse=args.langfuse))
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        if report["status"] == "incomplete":
+            sys.exit(1)
     except (ValueError, RuntimeError, OSError, TimeoutError, KeyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)

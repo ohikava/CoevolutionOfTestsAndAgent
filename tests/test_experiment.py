@@ -98,12 +98,77 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             save(run_dir/'candidates.json',[candidate])
             return dict(status='completed',answer='done',usage=usage)
         independent = 'SELECT x FROM items WHERE x >= 3' if self.use_fixture else 'SELECT x FROM items'
-        return dict(status='completed',answer=json.dumps(dict(approved=not self.reject_review,reason='One row per item',independent_sql=independent)),usage=usage)
+        review = ({'independent_sql': independent} if json.loads(message)['stage'] == 'solve' else
+                  {'approved': not self.reject_review, 'reason': 'One row per item'})
+        return dict(status='completed', answer=json.dumps(review), usage=usage)
 
     async def create_run(self, cfg=None):
         self.directory=self.root/'experiment'
         prepare(self.directory,cfg or self.config(),self.data)
         return Experiment(self.directory,role_runner=self.fake)
+
+    async def test_old_synthetic_provenance_is_private_in_optimizer_observations(self):
+        experiment = await self.create_run(self.config(max_iterations=1, checkpoint_iterations=[0, 1]))
+        experiment.url = 'http://127.0.0.1:8000'
+        await experiment.train(read(self.directory/'split.json')[0], 0, 'dynamic')
+        cp = read(self.directory/'split-42/replicate-0/dynamic/checkpoints/1.json')
+        batch = Path(cp['batch'])
+        origins = read(batch/'provenance.json')
+        synthetic_id, = cp['dataset']['references']
+        self.assertIn('review', origins[synthetic_id])
+        origins[synthetic_id]['private_extension'] = 'answer key'
+        save(batch/'provenance.json', origins)
+        case = next(c for c in build_context(batch)['cases'] if c['instance_id'] == synthetic_id)
+        self.assertEqual(set(case['provenance']), {'source','parent_failure_ids','created_iteration','agent_version','review_status'})
+
+    async def test_resume_restores_accuracy_for_unchanged_checkpoint(self):
+        self.regress = True
+        experiment = await self.create_run(self.config(network_max_attempts=1))
+        split = read(self.directory/'split.json')[0]
+        experiment.url = 'http://127.0.0.1:8000'
+        async def interrupt(role, message, **kwargs):
+            from sql_evolution.tracing import experiment_context
+            if role == 'optimizer' and experiment_context.get()['iteration'] == 2:
+                raise RuntimeError('interrupted during round two')
+            return await self.fake(role, message, **kwargs)
+        experiment.role_runner = interrupt
+        with self.assertRaisesRegex(RuntimeError, 'interrupted during round two'):
+            await experiment.train(split, 0, 'static')
+        resumed = Experiment(self.directory, role_runner=self.fake)
+        resumed.url = experiment.url
+        await resumed.train(split, 0, 'static')
+        checkpoints = self.directory/'split-42/replicate-0/static/checkpoints'
+        final = read(checkpoints/'3.json')
+        self.assertNotEqual(read(checkpoints/'0.json')['score'], read(checkpoints/'1.json')['score'])
+        self.assertEqual(final['score'], read(Path(final['batch'])/'summary.json'))
+
+    async def test_attempt_accounting_reads_each_events_file_once(self):
+        from sql_evolution import pi
+        experiment = await self.create_run()
+        recovered = []
+        async def model(role, message, *, run_dir, **kwargs):
+            run_dir.mkdir()
+            (run_dir/'events.jsonl').write_text('')
+            return {'status': 'completed', 'answer':'ok', 'usage':{'cost':{'total':.1}}}
+        experiment.role_runner = model
+        meta = dict(arm='static',split_seed=42,replicate_id=0,phase='optimization')
+        with patch.object(pi, '_recover_usage', side_effect=lambda path, result: recovered.append(path)):
+            for number in range(3):
+                await experiment.execute('optimizer','test',self.directory/str(number),metadata=meta)
+            records = experiment.training_records(meta)
+        self.assertEqual(len(records), 3)
+        self.assertEqual(len(recovered), 3)
+        self.assertEqual(totals(records), totals(collect(self.directory)))
+
+    async def test_provider_budget_exhaustion_is_not_a_scored_solver_failure(self):
+        experiment = await self.create_run(self.config(network_max_attempts=1))
+        async def unavailable(role, message, **kwargs):
+            raise RuntimeError('Provider budget exhausted')
+        experiment.role_runner = unavailable
+        execution = self.directory/'provider-budget'
+        with self.assertRaisesRegex(RuntimeError, 'Provider budget exhausted'):
+            await experiment.execute('agent', 'question', execution, metadata={})
+        self.assertFalse((execution/'completed.json').exists())
 
     async def test_full_protocol_unchanged_growth_barrier_and_resume(self):
         experiment=await self.create_run()

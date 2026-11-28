@@ -49,6 +49,19 @@ uv run --locked --env-file .env python -m sql_evolution.loop --limit 5 --count 3
 Для сравнения версий сохранять отдельный замер на исходных фиксированных задачах:
 результаты на меняющихся наборах зависят также от их сложности.
 
+## Подготовка данных для чистого checkout
+
+Из корня репозитория установите зависимости и подготовьте Spider 2.0-Lite. Для загрузки данных нужны Git и доступ к GitHub и Google Drive.
+
+```bash
+uv sync --locked
+npm ci
+uv run --locked python -m sql_evolution.prepare_spider
+./run-experiment.sh pilot --dry-run --output-dir runs/pilot-preflight
+```
+
+Установщик берёт вопросы, документацию и эталонные CSV из ревизии `cafb867313aab4e674652054198f383cf4018943` и загружает официальный архив SQLite размером 457 МБ. Перед распаковкой он сверяет SHA256 архива. Готовый каталог `data/spider2/spider2-lite` содержит 135 локальных задач и 30 баз. Для повторной установки из скачанного архива передайте `--sqlite-archive /path/to/local_sqlite.zip`. Для отдельной копии укажите новый `--output-dir`. Если данные уже есть, достаточно команды `pilot --dry-run` для проверки документов, эталонов и состава разбиения. [Метаданные Spider](https://github.com/xlang-ai/Spider2/tree/cafb867313aab4e674652054198f383cf4018943/spider2-lite) · [Архив SQLite](https://drive.usercontent.google.com/download?id=1coEVsCZq-Xvj9p2TnhBFoFTsY-UoYGmG&export=download&authuser=0&confirm=t)
+
 ## Локальный SQL-сервис
 
 Скачанные `.sqlite` лежат в `data/spider2/spider2-lite/resource/databases/`.
@@ -163,15 +176,10 @@ uv run --locked python -m sql_evolution.evaluation runs/<batch-directory> --time
 Дубликаты значений учитываются, числовой допуск — `abs_tol=0.01`,
 `rel_tol=1e-9`. CSV читаются с определением числовых столбцов и пропусков;
 пропуски нормализуются в ноль, как в локальном оценщике датасета.
-Это метрика бенчмарка с указанными ограничениями, а не строгое равенство таблиц.
+Например, в закреплённой разметке `local210` требуется назвать хабы, а оба варианта `condition_cols` проверяют только процент роста. Опубликованный SQL возвращает все 21 имя из эталонных CSV и получает 0. При разборе ошибок для статьи учитывайте такие расхождения между вопросом и официальным баллом.
 
 Оценка получает статус `correct`, `incorrect`, `execution_error`,
-`missing_submission` или `evaluation_error`. Accuracy — число `correct`, делённое
-на все задачи выбранного прогона; отсутствие ответа и ошибки SQL дают ноль.
-Проблемы эталонов и превышение лимита строк получают `score=null` и
-`correctness_evaluated=false`; accuracy в таком отчёте — нижняя оценка.
-SQL выполняется только для чтения с таймаутом, без обрезки результатов:
-превышение лимита строк не может дать положительный балл по совпавшему префиксу.
+`missing_submission` или `evaluation_error`. Accuracy равна доле верных ответов во всей выбранной группе. Ошибочный SQL и исчерпание бюджета решателем дают ноль. Сбой провайдера или отсутствие эталона оставляют `score=null`, `accuracy=null` и `correctness_evaluated=false`. Такой пакет требует восстановления перед оптимизацией. Если ответ превысил лимит строк, а все допустимые эталоны укладываются в лимит, число строк уже доказывает ошибку. Если допустимый эталон также длиннее лимита, для оценки потребуется поднять лимит.
 Код выхода отдельной команды — 1 при проблемах оценивания, 0 при завершённой
 проверке независимо от accuracy. `--dry-run` не вычисляет оценки.
 
@@ -381,8 +389,10 @@ SQL сравнивается с эталоном только на ней. Ос�
 
 Если вопрос фильтрует по интервалу с двумя границами, генератор добавляет строки
 ниже интервала, на нижней границе, внутри, на верхней границе и выше интервала.
-Поле `range_check` задаёт границы и SQL для чтения сравниваемых значений.
-`add_case` проверяет покрытие и сам заменяет помеченный предикат диапазона
+Поле `range_check` задаёт нижнюю и верхнюю границы. Валидатор сам извлекает
+проверяемое выражение и условия отбора строк из эталонного SQL. Если старый
+кандидат содержит `values_sql`, его результаты также проходят сверку с этими данными.
+`add_case` проверяет покрытие и заменяет помеченный предикат диапазона
 на истинное условие. Если результат на синтетических строках совпадает с
 эталоном, кандидат отклоняется.
 
@@ -477,9 +487,7 @@ previous round. `read_tool_result` pages through full saved observations by even
 and Unicode character offset; SQL-level truncation cannot be undone.
 
 Dynamic generation uses only training databases and deduplicates against accumulated
-train and prior generation history. Execution checks precede an independent reviewer
-model call and execution of its independently proposed SQL. Only admitted tasks enter
-train. Generation/reviewer/tool repair budgets are fixed in the configuration; zero
+train and prior generation history. A reviewer first receives the question, database name and schema and submits its own SQL. The runner saves this solution, executes it, then asks for a separate critique with the author's reference and counterexample. Each stage has its own retry limit. The optimizer receives only the source, parent IDs, creation round, agent version and admission status for synthetic tasks. The full review stays in the admission record. Only admitted tasks enter train. Generation/reviewer/tool repair budgets are fixed in the configuration; zero
 admissions do not restart a round forever. Automated semantic review can be wrong:
 inspect a sample of accepted tasks and record manual disagreements before using the
 results in the paper. `semantic-audit.csv` samples 10% of admitted tasks (at least one);
@@ -574,7 +582,7 @@ Static and dynamic train concurrently (up to eight question executions by defaul
 Each arm retains sequential optimization rounds; holdout still starts only after
 all planned training trajectories finish. After that barrier the two arms also
 run their holdout batches concurrently. SQLite evaluation runs outside the event
-loop, while task results and ledger updates are persisted through the event loop.
+loop. Each finished attempt updates its own durable record. The runner rebuilds the in-memory cost index once on recovery and publishes ledger.json at checkpoints and on exit.
 The owned SQL subprocess writes diagnostics to `sql-service.log` rather than an
 undrained pipe. Telemetry network delivery runs in a detached process. Checkpoints, model/SQL
 workers and trainer shutdown never await that process.
@@ -746,13 +754,13 @@ descriptions. Use `./run-experiment.sh comparison` for the main run or
 `./run-experiment.sh resume runs/<run-id>` to continue an existing run with the
 same runtime. The GEPA engine state, round journals and admission records let
 the runner reuse confirmed results. Search is bounded by `max_iterations`
-and `max_metric_calls`.
+and `max_metric_calls`. The baseline requires a full validation set. A new round starts only if the remaining budget can cover two minibatches and a full validation. A run may therefore end with unused metric calls.
 
 Each GEPA size directory contains `summary.json`, `paired-tasks.csv`,
 `holdout-by-round.svg`, `ledger.json` and a `semantic-audit.csv` sample
 when synthetic cases were admitted. Each round selects the best version so far
 on the validation set. The primary comparison uses the last completed round
-shared by the two arms. Holdout evaluation costs are recorded separately.
+shared by the two arms. Each selected version is evaluated on holdout once per arm and replicate. An unchanged selected version reuses that measurement in subsequent rounds. The stability statistic measures how long the selected version stays above the threshold. Estimating repeatability of a stochastic solver requires independent executions. Holdout evaluation costs are recorded separately.
 
 Each `versions/<id>.json` records cumulative training usage through the
 candidate's validation in `training` and usage for that round in
@@ -771,11 +779,11 @@ belong only to the dynamic arm that produced them.
 
 Run `./run-experiment.sh comparison --output-dir runs/scaling` for GEPA, or
 use the Python runner with `--config configs/comparison.toml` for static/dynamic.
-The runner processes sizes sequentially. Each child directory (e.g.
+The runner processes sizes sequentially. With `--langfuse` each size has its own trainer process and span outbox. GEPA exports one saved holdout evaluation per selected version hash and arm, together with the rounds that used it. A training-only pilot has zero holdout exports. Each child directory (e.g.
 `runs/scaling/scaling-5pct/`) is a standalone experiment with its own split,
 checkpoints, logs, ledger and reports. Point the progress monitor at a child.
 The parent writes `size-comparison.json` after each completed size, including
 actual starting counts per seed and holdout accuracy per run. GEPA accuracy is
 reported at the last shared round for each pair.
-Resume the whole series with `./run-experiment.sh resume runs/scaling`.
+Resume the whole series with `./run-experiment.sh resume runs/scaling`. Completed children refresh their manual audit counts from `semantic-audit.csv` and copy them into the parent comparison. This step uses only saved results.
 Pilot and smoke profiles still run once at full size.

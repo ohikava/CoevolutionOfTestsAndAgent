@@ -119,6 +119,8 @@ class GEPAAdapter:
         self.train = self.initial
         self.train_ids = TaskIds(split['ids']['train_initial'])
         self.validation_ids = TaskIds(split['ids']['valset'])
+        if len(self.validation_ids) > self.cfg['max_metric_calls']:
+            raise ValueError('GEPA metric budget cannot cover the full baseline validation set')
         self.blocked_ids = set(split['ids']['valset']) | set(split['ids']['holdout'])
         self.databases = sorted({t['db'] for t in self.initial['tasks']})
         self.rng = random.Random(plan['search_seed'])
@@ -477,7 +479,10 @@ class GEPAAdapter:
     def stop(self, state):
         self.check()
         self.engine_metric_calls = state.total_num_evals
-        if state.total_num_evals >= self.cfg['max_metric_calls']:
+        # The pinned engine checks its stopper between rounds. Once started, an
+        # accepted proposal requires two full minibatches and one full valset.
+        round_capacity = 2 * self.cfg['reflection_minibatch_size'] + len(self.validation_ids)
+        if self.cfg['max_metric_calls'] - state.total_num_evals < round_capacity:
             self.stop_reason = 'metric_call_limit'
         elif state.i + 1 >= self.cfg['max_iterations']:
             self.stop_reason = 'round_limit'

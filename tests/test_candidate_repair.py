@@ -31,6 +31,54 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
     def admission(self):
         return read(self.directory/'split-42/replicate-0/dynamic/iteration-1/generation/admission.json')
 
+    async def test_historical_review_records_are_not_model_inputs(self):
+        experiment = await self.create_run(self.config(max_iterations=2,checkpoint_iterations=[0,1,2]))
+        experiment.url = 'http://127.0.0.1:8000'
+        arm = self.directory/'split-42/replicate-0/dynamic'
+        save(arm/'generation-history.json', [{
+            'question': 'Previously reviewed question', 'status': 'admitted',
+            'review': {'independent_sql':'PRIVATE_HISTORICAL_SQL'},
+            'rejection_codes': [{'nested':'PRIVATE_HISTORICAL_SQL'}],
+            'reason': {'unexpected':'PRIVATE_HISTORICAL_SQL'},
+        }])
+        observed = []
+        async def model(role, message, **kwargs):
+            if role in ('optimizer', 'generator'):
+                context = kwargs[role+'_context']
+                contents = json.dumps(context) + message
+                self.assertNotIn('PRIVATE_HISTORICAL_SQL', contents)
+                self.assertNotIn('independent_sql', contents)
+                observed.append(role)
+            return await self.fake(role, message, **kwargs)
+        experiment.role_runner = model
+        await experiment.train(read(self.directory/'split.json')[0],0,'dynamic')
+        self.assertEqual(observed, ['optimizer','generator','optimizer','generator'])
+
+    async def test_blind_solution_and_critique_retry_invalid_json_separately(self):
+        experiment = await self.create_run(self.config(max_iterations=1, checkpoint_iterations=[0,1]))
+        experiment.url = 'http://127.0.0.1:8000'
+        requests = []
+        async def model(role, message, **kwargs):
+            result = await self.fake(role, message, **kwargs)
+            if role == 'reviewer':
+                payload = json.loads(message)
+                stage = payload.get('stage')
+                requests.append(stage)
+                if stage == 'solve':
+                    self.assertEqual(set(payload), {'stage','db','question','schema'})
+                if requests.count(stage) == 1:
+                    result['answer'] = '[]'
+                elif stage == 'solve':
+                    result['answer'] = json.dumps({'independent_sql':'SELECT x FROM items'})
+                else:
+                    self.assertIn('reference_sql', payload)
+                    result['answer'] = json.dumps({'approved':True,'reason':'One row per item.'})
+            return result
+        experiment.role_runner = model
+        await experiment.train(read(self.directory/'split.json')[0], 0, 'dynamic')
+        self.assertEqual(requests, ['solve','solve','critique','critique'])
+        self.assertEqual(len(self.admission()['admitted']), 1)
+
     async def test_403_retries_identical_review_and_does_not_request_task_repair(self):
         experiment = await self.setup_experiment()
         requests = []
@@ -44,11 +92,34 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
         experiment.role_runner = model
         result = await self.run_quietly(experiment)
         self.assertEqual(result['status'],'complete')
-        self.assertEqual(len(requests),3)
-        self.assertEqual(len(set(requests)),1)
+        self.assertEqual(len(requests),4)
+        self.assertEqual(len(set(requests[:3])),1)
+        self.assertEqual(json.loads(requests[-1])['stage'], 'critique')
         self.assertEqual(len(self.admission()['admitted']),1)
         self.assertFalse(any(c['phase']=='generation_repair' for c in self.calls))
         self.assertFalse(self.admission()['stage_errors'])
+
+    async def test_resume_after_critique_failure_reuses_blind_answer(self):
+        experiment = await self.create_run(self.config(max_iterations=1, checkpoint_iterations=[0,1],
+                                                       network_max_attempts=1))
+        split = read(self.directory/'split.json')[0]
+        experiment.url = 'http://127.0.0.1:8000'
+        stages = []
+        async def model(role, message, **kwargs):
+            if role == 'reviewer':
+                stage = json.loads(message)['stage']
+                stages.append(stage)
+                if stages == ['solve','critique']:
+                    raise RuntimeError('interrupted during critique')
+            return await self.fake(role, message, **kwargs)
+        experiment.role_runner = model
+        with self.assertRaisesRegex(RuntimeError, 'interrupted during critique'):
+            await experiment.train(split, 0, 'dynamic')
+        resumed = Experiment(self.directory, role_runner=model)
+        resumed.url = experiment.url
+        await resumed.train(split, 0, 'dynamic')
+        self.assertEqual(stages, ['solve','critique','critique'])
+        self.assertEqual(len(self.admission()['admitted']), 1)
 
     async def test_semantic_rejection_is_returned_to_generator_and_revised_case_is_reviewed(self):
         experiment = await self.setup_experiment()
@@ -57,11 +128,10 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
         async def model(role,message,**kwargs):
             nonlocal reviews
             result = await self.fake(role,message,**kwargs)
-            if role == 'reviewer':
+            if role == 'reviewer' and json.loads(message)['stage'] == 'critique':
                 reviews += 1
                 if reviews == 1:
-                    result['answer'] = json.dumps({'approved':False,'reason':'Clarify duplicate handling.',
-                                                   'independent_sql':'SELECT x FROM items'})
+                    result['answer'] = json.dumps({'approved':False,'reason':'Clarify duplicate handling.'})
             if role == 'generator' and experiment_context.get()['phase']=='generation_repair':
                 feedback = kwargs['generator_context']['repair_feedback']
                 feedbacks.append(feedback)
@@ -107,7 +177,7 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
         admitted = self.admission()['admitted']
         self.assertEqual(len(admitted),1)
         self.assertEqual(admitted[0]['task']['question'],repair_questions[0])
-        self.assertEqual(sum(c['role']=='reviewer' for c in self.calls),1)
+        self.assertEqual(sum(c['role']=='reviewer' for c in self.calls),2)
 
     async def test_duplicate_task_feedback_does_not_remove_training_question_from_dedup(self):
         experiment = await self.setup_experiment()
@@ -139,15 +209,14 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
                 candidate = copy.deepcopy(feedback['rejected_candidate'])
                 candidate['question'] += f" Revision {feedback['repair_attempt']}."
                 save(kwargs['run_dir']/'candidates.json',[candidate])
-            if role == 'reviewer':
-                result['answer'] = json.dumps({'approved':False,'reason':'Still ambiguous.',
-                                               'independent_sql':'SELECT x FROM items'})
+            if role == 'reviewer' and json.loads(message)['stage'] == 'critique':
+                result['answer'] = json.dumps({'approved':False,'reason':'Still ambiguous.'})
             return result
         experiment.role_runner = model
         report = await self.run_quietly(experiment)
         self.assertEqual(report['status'],'complete')
         self.assertEqual(sum(c['phase']=='generation_repair' for c in self.calls),2)
-        self.assertEqual(sum(c['role']=='reviewer' for c in self.calls),3)
+        self.assertEqual(sum(c['role']=='reviewer' for c in self.calls),6)
         self.assertEqual(len(self.admission()['admitted']),0)
         self.assertEqual(len(self.admission()['rejected'][0]['repair_history']),2)
 
@@ -157,11 +226,10 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
         async def model(role,message,**kwargs):
             nonlocal reviews
             result = await self.fake(role,message,**kwargs)
-            if role == 'reviewer':
+            if role == 'reviewer' and json.loads(message)['stage'] == 'solve':
                 reviews += 1
                 if reviews == 1:
-                    result['answer'] = json.dumps({'approved':True,'reason':'Looks correct.',
-                                                   'independent_sql':'SELECT DISTINCT x FROM items'})
+                    result['answer'] = json.dumps({'independent_sql':'SELECT DISTINCT x FROM items'})
             if role == 'generator' and 'repair_feedback' in kwargs['generator_context']:
                 feedback = kwargs['generator_context']['repair_feedback']
                 self.assertIn('independent_sql_result_mismatch',feedback['rejection']['reason'])
@@ -181,11 +249,10 @@ class CandidateRepairTests(unittest.IsolatedAsyncioTestCase):
         async def model(role,message,**kwargs):
             nonlocal reviews
             result = await self.fake(role,message,**kwargs)
-            if role == 'reviewer':
+            if role == 'reviewer' and json.loads(message)['stage'] == 'critique':
                 reviews += 1
                 if reviews == 1:
-                    result['answer'] = json.dumps({'approved':False,'reason':'Clarify output.',
-                                                   'independent_sql':'SELECT x FROM items'})
+                    result['answer'] = json.dumps({'approved':False,'reason':'Clarify output.'})
             if role == 'generator' and 'repair_feedback' in kwargs['generator_context']:
                 candidate = copy.deepcopy(kwargs['generator_context']['repair_feedback']['rejected_candidate'])
                 candidate['question'] += ' Output exactly one column x for each item.'

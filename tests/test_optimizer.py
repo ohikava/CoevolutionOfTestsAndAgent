@@ -36,6 +36,7 @@ class OptimizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(compare_evaluations(before, scores(1, 1))["accepted"])
         for after in (scores(1, 0), scores(1, None), before):
             self.assertFalse(compare_evaluations(before, after)["accepted"])
+        self.assertEqual(compare_evaluations(before, scores(1, None))["regressed"], [])
         with self.assertRaises(ValueError):
             compare_evaluations(before, before[:1])
 
@@ -198,6 +199,28 @@ console.log(JSON.stringify({reads,edit,skill,invalid,finish}));
                 report = await optimize(batch, data_dir=data, output_dir=root / 'optimization')
                 self.assertEqual(report['status'], 'accepted')
                 self.assertTrue((root / 'optimization/changes.diff').exists())
+            async def unavailable(**kwargs):
+                path = kwargs['output_dir']
+                path.mkdir()
+                (path / 'evaluation.jsonl').write_text(json.dumps({
+                    'instance_id': 'local001', 'score': None, 'status': 'evaluation_error'}))
+                return {'batch_dir': str(path)}
+            with patch('sql_evolution.optimizer.run_role', side_effect=propose), patch('sql_evolution.agent.run_sample', side_effect=unavailable):
+                report = await optimize(batch, data_dir=data, output_dir=root / 'incomplete')
+                self.assertEqual(report['status'], 'incomplete')
+                self.assertFalse(report['gate']['valid_evaluation'])
             (batch / 'evaluation.jsonl').write_text(json.dumps({'instance_id':'local001', 'score':None}) + '\n')
             with self.assertRaisesRegex(ValueError, 'infrastructure'):
                 build_context(batch)
+            # Older samples labeled all failed invocations as missing submissions.
+            (batch / 'evaluation.jsonl').write_text(json.dumps({
+                'instance_id': 'local001', 'score': 0, 'status': 'missing_submission'}))
+            for log in (directory/'result.json', batch/'results.jsonl'):
+                with self.subTest(log=log.name):
+                    failure = {'instance_id': 'local001', 'status': 'error', 'error': 'HTTP 503 from provider'}
+                    log.write_text(json.dumps(failure))
+                    with self.assertRaisesRegex(ValueError, 'infrastructure'):
+                        build_context(batch)
+                    log.write_text(json.dumps({**failure, 'error': 'Turn budget exhausted (12)'}))
+                    self.assertEqual(build_context(batch)['cases'][0]['evaluation']['score'], 0)
+                    log.unlink()

@@ -14,7 +14,7 @@ from uuid import uuid4
 from sql_evolution.accounting import token_breakdown
 from sql_evolution.agent import run_sample, task_message, validate_sql_context
 from sql_evolution.artifacts import load_version, version_hash
-from sql_evolution.evaluation import FIXTURE_METRIC, SYNTHETIC_METRIC, compare_rows
+from sql_evolution.evaluation import FIXTURE_METRIC, SYNTHETIC_METRIC, compare_rows, solver_error_evaluation
 from sql_evolution.generator import generate
 from sql_evolution.optimizer import optimize
 from sql_evolution.pi import ROOT, run_role
@@ -91,14 +91,12 @@ async def run_synthetic(generation_dir: Path, *, agent_version: dict,
                 result_path = directory / 'result.json'
                 if result_path.exists():
                     record['usage'] = json.loads(result_path.read_text()).get('usage', {})
-                record.update(score=0, status='missing_submission', error=str(exc) or type(exc).__name__)
+                record.update(solver_error_evaluation(task_id, exc, record['metric']))
             else:
                 try:
                     predicted = service.query(task['db'], result['answer'], 1000, 10, fixture=fixture)
-                    if fixture is None:
-                        matched = compare_rows(predicted, gold[task_id])
-                    else:
-                        matched = not predicted['truncated'] and compare_rows(predicted, gold[task_id])
+                    matched = not predicted['truncated'] and compare_rows(predicted, gold[task_id])
+                    if fixture is not None:
                         record['dataset_matches'] = {'fixture': matched}
                     record.update(score=int(matched), status='correct' if matched else 'incorrect')
                 except sqlite3.Error as exc:
@@ -112,8 +110,9 @@ async def run_synthetic(generation_dir: Path, *, agent_version: dict,
     finally:
         scored = sum(r['score'] is not None for r in records)
         correct = sum(r['score'] == 1 for r in records)
+        complete = scored == len(tasks)
         summary.update(finished=len(records), correct=correct, scored=scored,
-            accuracy=correct / scored if scored else None,
+            correctness_evaluated=complete, accuracy=correct / scored if complete else None,
             cost_usd=sum(r.get('usage', {}).get('cost', {}).get('total', 0) for r in records),
             total_tokens=sum(r.get('usage', {}).get('totalTokens', 0) for r in records),
             token_breakdown=token_breakdown(records),
@@ -144,7 +143,8 @@ async def run_cycle(*, output_dir: Path | None = None, batch_dir: Path | None = 
                                       output_dir=directory / 'optimization', langfuse=langfuse)
         report['optimization'] = optimization
         if optimization['status'] != 'accepted':
-            report['status'] = 'optimization_' + optimization['status']
+            report['status'] = ('incomplete' if optimization['status'] == 'incomplete'
+                                else 'optimization_' + optimization['status'])
             return report
         generation = await generate(directory / 'optimization', data_dir=data_dir,
             service_url=service_url, count=count, output_dir=directory / 'generation', langfuse=langfuse)
@@ -155,7 +155,7 @@ async def run_cycle(*, output_dir: Path | None = None, batch_dir: Path | None = 
             agent_version=candidate, output_dir=directory / 'synthetic-candidate',
             data_dir=data_dir, service_url=service_url,
             max_tool_calls=manifest['max_tool_calls'], max_turns=manifest['max_turns'], langfuse=langfuse)}
-        report['status'] = 'completed_provisional'
+        report['status'] = 'completed_provisional' if report['synthetic']['candidate']['correctness_evaluated'] else 'incomplete'
         return report
     except BaseException as exc:
         report.update(status='error', error=str(exc) or type(exc).__name__)
@@ -178,7 +178,10 @@ def main():
     parser.add_argument('--langfuse', action='store_true')
     args = parser.parse_args()
     try:
-        print(json.dumps(asyncio.run(run_cycle(**vars(args))), ensure_ascii=False, indent=2))
+        report = asyncio.run(run_cycle(**vars(args)))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if report['status'] == 'incomplete':
+            sys.exit(1)
     except (ValueError, RuntimeError, OSError, TimeoutError, KeyError) as exc:
         print(f'Error: {exc}', file=sys.stderr)
         sys.exit(1)

@@ -51,6 +51,20 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                 result = await run_synthetic(generation, agent_version=current_version(ROOT), output_dir=root / 'failure', data_dir=root)
             self.assertEqual(result['correct'], 0)
             self.assertEqual(result['scored'], 1)
+            oversized = 'WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1001) SELECT x FROM n'
+            with self.subTest('oversized answer'), patch('sql_evolution.loop.run_role', return_value={'answer': oversized}):
+                result = await run_synthetic(generation, agent_version=current_version(ROOT),
+                                             output_dir=root / 'oversized', data_dir=root)
+                self.assertEqual(result['scored'], 1)
+                self.assertEqual(result['accuracy'], 0)
+            with self.subTest('provider failure'), patch('sql_evolution.loop.run_role', side_effect=TimeoutError()):
+                result = await run_synthetic(generation, agent_version=current_version(ROOT),
+                                             output_dir=root / 'timeout', data_dir=root)
+                self.assertEqual(result['scored'], 0)
+                self.assertFalse(result['correctness_evaluated'])
+                self.assertIsNone(result['accuracy'])
+                record = json.loads((root / 'timeout/evaluation.jsonl').read_text())
+                self.assertEqual((record['status'], record['score']), ('evaluation_error', None))
             fixture = [{'table': 't', 'columns': ['x'], 'rows': [[7]]}]
             (generation / 'references.json').write_text(json.dumps([
                 {**tasks[0], 'reference_sql': 'SELECT x FROM t', 'fixture': fixture}]))
@@ -96,7 +110,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                 return {'status': 'accepted'}
             with patch('sql_evolution.loop.optimize', side_effect=accepted), \
                  patch('sql_evolution.loop.generate', new_callable=AsyncMock, return_value={'status': 'pending_semantic_review'}) as generator, \
-                 patch('sql_evolution.loop.run_synthetic', new_callable=AsyncMock, return_value={'correct': 1}) as synthetic:
+                 patch('sql_evolution.loop.run_synthetic', new_callable=AsyncMock, return_value={'correct': 1, 'correctness_evaluated': True}) as synthetic:
                 report = await run_cycle(batch_dir=batch, output_dir=root / 'cycle', langfuse=True)
             self.assertTrue(generator.await_args.kwargs['langfuse'])
             from sql_evolution.tracing import session_id
@@ -109,3 +123,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(report['synthetic']), {'candidate'})
             self.assertNotIn('synthetic_paired', report)
             self.assertFalse((root / 'cycle/synthetic-parent').exists())
+            with patch('sql_evolution.loop.optimize', side_effect=accepted), \
+                 patch('sql_evolution.loop.generate', return_value={'status': 'pending_semantic_review'}), \
+                 patch('sql_evolution.loop.run_synthetic', return_value={'accuracy': None, 'correctness_evaluated': False}):
+                report = await run_cycle(batch_dir=batch, output_dir=root / 'incomplete/cycle', langfuse=True)
+            self.assertEqual(report['status'], 'incomplete')

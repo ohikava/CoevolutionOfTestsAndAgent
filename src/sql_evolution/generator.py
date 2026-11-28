@@ -15,9 +15,10 @@ from uuid import uuid4
 from sql_evolution.artifacts import load_version, validate_version, version_hash
 from sql_evolution.datasets import digest
 from sql_evolution.evaluation import compare_rows
-from sql_evolution.optimizer import validate_context as validate_optimizer_context
+from sql_evolution.optimizer import observation_provenance, validate_context as validate_optimizer_context
 from sql_evolution.pi import ROOT, run_role
-from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA, RANGE_START, RANGE_END
+from sql_evolution.range_validation import require_no_range
+from sql_evolution.sql_server import DatabaseService, DEFAULT_DATA
 
 
 class DatabaseChangedError(ValueError):
@@ -43,8 +44,9 @@ def validate_context(context: dict) -> None:
     if type(context.get("count")) is not int or not 1 <= context["count"] <= 20:
         raise ValueError("count must be between 1 and 20")
     failures = {c["instance_id"] for c in context["cases"] if c["evaluation"]["score"] == 0}
+    source_failures = set(context.get("source_failure_ids", failures))
     evidence = context["optimization"].get("evidence_ids", [])
-    if not evidence or not set(evidence) <= failures:
+    if not failures <= source_failures or not evidence or not set(evidence) <= source_failures:
         raise ValueError("Optimization evidence must refer to source development failures")
 
 
@@ -55,6 +57,9 @@ def build_context(optimization_dir: Path, *, data_dir: Path = DEFAULT_DATA,
     if report.get("status") not in ("accepted", "applied", "unchanged"):
         raise ValueError("Generator requires an accepted optimization")
     source = json.loads((optimization_dir / "context.json").read_text())
+    for case in source["cases"]:
+        if "provenance" in case:
+            case["provenance"] = observation_provenance(case["provenance"])
     candidate = load_version(optimization_dir / "candidate.json")
     if (report.get("parent_sha256") != version_hash(source["version"])
             or report.get("candidate_sha256") != version_hash(candidate)):
@@ -99,15 +104,14 @@ def validate_candidates(candidates: list[dict], context: dict, service: Database
         for key in fields - {"parent_failure_ids"}:
             if not isinstance(case[key], str) or not case[key].strip() or len(case[key]) > 60000:
                 raise ValueError(f"Invalid candidate text: {key}")
-        if ("range_check" not in case
-                and any(marker in case["reference_sql"] for marker in (RANGE_START, RANGE_END))):
-            raise ValueError("A marked range predicate requires range_check")
         parents = case["parent_failure_ids"]
         if (not isinstance(parents, list) or not parents or any(not isinstance(i, str) for i in parents)
                 or len(set(parents)) != len(parents) or not set(parents) <= failures.keys()):
             raise ValueError("Unknown parent development failure")
         if case["db"] not in context["databases"] or any(failures[i]["db"] != case["db"] for i in parents):
             raise ValueError("Candidate must use its parent failure database")
+        if "range_check" not in case:
+            require_no_range(case["reference_sql"], service.range_schema(case["db"]))
         if case["difficulty"] not in ("easy", "medium", "hard"):
             raise ValueError("Invalid difficulty")
         key = question_key(case["question"])
@@ -150,9 +154,10 @@ async def generate(optimization_dir: Path, *, data_dir: Path = DEFAULT_DATA,
         failures = {c["instance_id"] for c in context["cases"] if c["evaluation"]["score"] == 0}
         if not focus_ids or len(set(focus_ids)) != len(focus_ids) or not set(focus_ids) <= failures:
             raise ValueError("focus_ids must select unique source development failures")
+        # The optimizer's evidence describes the completed update. A user may
+        # choose a different real failure as the parent of the next task.
+        context["source_failure_ids"] = sorted(failures)
         context["cases"] = [c for c in context["cases"] if c["instance_id"] in focus_ids]
-        context["optimization"] = {**context["optimization"], "evidence_ids": [
-            i for i in context["optimization"]["evidence_ids"] if i in focus_ids]}
         context["databases"] = sorted({c["db"] for c in context["cases"]})
         context["database_sha256"] = {db: context["database_sha256"][db] for db in context["databases"]}
         validate_context(context)
@@ -168,7 +173,7 @@ async def generate(optimization_dir: Path, *, data_dir: Path = DEFAULT_DATA,
         message = "Generate new development tasks from this accepted optimizer change.\n" + json.dumps({
             "changes": context["changes"], "optimization": context["optimization"],
             "cases": [{k: c[k] for k in ("instance_id", "db", "question", "evaluation")} for c in context["cases"]],
-            "count": count, "max_tool_calls": max_tool_calls, "max_turns": max_turns}, ensure_ascii=False)
+            "focus_ids": focus_ids, "count": count, "max_tool_calls": max_tool_calls, "max_turns": max_turns}, ensure_ascii=False)
         result = await run_role("generator", message, run_dir=directory / "generator",
                                 generator_context=context, langfuse=langfuse)
         candidates = json.loads((directory / "generator/candidates.json").read_text())

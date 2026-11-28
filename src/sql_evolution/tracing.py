@@ -3,6 +3,10 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+import time
 import os
 import hashlib
 
@@ -204,92 +208,134 @@ def deliver_outbox(root, client, *, include_experiments=True, batch_size=100, ma
         updated_at=time.time(),mode='background_sender'))
 
 
-def export_experiments(root, client, *, max_runs=None):
-    """SDK v5 local-dataset experiments replay immutable predictions, never call LLMs.
+@dataclass(frozen=True)
+class HoldoutExport:
+    seed: int
+    replicate: int
+    arm: str
+    key: str | int
+    rounds: tuple[int, ...]
+    result: Path
+    submissions: Path
+    ack: Path
 
-    Export happens only beyond the durable training barrier. Solver executions
-    receive input only; expected output is attached here in evaluator-only data.
-    Deterministic experiment IDs allow a server-side retry to replace the same run.
-    """
+
+def holdout_exports(root, cfg):
+    """Enumerate the evaluations actually scheduled by the training protocol."""
+    from sql_evolution.datasets import digest, read
+    if cfg.get('training_only'):
+        return
+    if 'checkpoint_iterations' in cfg:
+        for seed in cfg['split_seeds']:
+            for replicate in range(cfg['replicates']):
+                for arm in cfg['arms']:
+                    base = root/f'split-{seed}'/f'replicate-{replicate}'/arm/'holdout'
+                    for n in cfg['checkpoint_iterations']:
+                        yield HoldoutExport(seed, replicate, arm, n, (n,), base/f'{n}.json',
+                                            base/f'batch-{n}'/'submissions', base/f'export-{n}.json')
+        return
+
+    frozen = read(root/'holdout-plan.json')
+    if digest(frozen) != read(root/'state.json')['holdout_plan_sha256']:
+        raise ValueError('Frozen holdout plan changed before export')
+    for plan in frozen:
+        seed, replicate, arm = plan['split_seed'], plan['replicate_id'], plan['arm']
+        base = root/f'split-{seed}'/f'replicate-{replicate}'/arm/'holdout'
+        by_hash = {}
+        for point in plan['points']:
+            sha = plan['versions'][str(point['candidate_id'])]['agent_hash']
+            by_hash.setdefault(sha, []).append(point['iteration'])
+        for sha, rounds in by_hash.items():
+            yield HoldoutExport(seed, replicate, arm, sha, tuple(rounds), base/sha/'result.json',
+                                base/sha/'batch'/'submissions', base/f'export-{sha}.json')
+
+
+def replay_data(split, evaluator):
+    from sql_evolution.evaluation import METRIC
+    data = []
+    for task in split['holdout']:
+        expected = {'dataset_version': split['sha256'], 'metric': METRIC}
+        inputs = {'instance_id': task['instance_id']}
+        if evaluator is not None:
+            inputs = task
+            standard, references = evaluator.references(task['instance_id'])
+            expected = {'metric': METRIC, 'standard': standard,
+                        'alternatives': [{'table_excerpt': [c[:20] for c in table],
+                            'excerpt_truncated': any(len(c) > 20 for c in table), 'condition_cols': cols,
+                            'artifact_path': str(path), 'csv_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                            for path, table, cols in references]}
+        data.append({'input': inputs, 'expected_output': expected, 'metadata': {'dataset_version': split['sha256']}})
+    return data
+
+
+def export_experiments(root, client, *, max_runs=None):
+    """Replay immutable holdout predictions after the barrier. No model calls."""
+    from langfuse import Evaluation
     from sql_evolution.datasets import read, save, digest
     from sql_evolution.evaluation import Evaluator
-    from langfuse import Evaluation
-    state_path=root/'state.json'
-    if not state_path.exists() or not read(state_path).get('training_frozen'):
+    if not (root/'state.json').exists() or not read(root/'state.json').get('training_frozen'):
         return 'pending'
-    cfg=read(root/'config.json')
-    manifest=read(root/'manifest.json')
-    from pathlib import Path
-    evaluator=Evaluator(Path(manifest['data_dir']))
-    status='delivered'
-    processed=0
-    for split in read(root/'split.json'):
-        data=[]
-        for task in split['holdout']:
-            standard,references=evaluator.references(task['instance_id'])
-            data.append({'input':task if cfg['logging_mode']=='content' else {'instance_id':task['instance_id']},'expected_output':{'metric':'spider2-lite-column-v1',
-                'standard':standard,'alternatives':[{'table_excerpt':[c[:20] for c in table],
-                    'excerpt_truncated':any(len(c)>20 for c in table), 'condition_cols':cols,
-                    'artifact_path':str(path),'csv_sha256':hashlib.sha256(path.read_bytes()).hexdigest()} for path,table,cols in references]},
-                'metadata':{'dataset_version':split['sha256']}})
-        if cfg['logging_mode'] != 'content':
-            for item in data:
-                item['expected_output']={'dataset_version':split['sha256'],'metric':'spider2-lite-column-v1'}
-        for replicate in range(cfg['replicates']):
-            for arm in cfg['arms']:
-                base=root/f"split-{split['seed']}"/f'replicate-{replicate}'/arm/'holdout'
-                for iteration in cfg['checkpoint_iterations']:
-                    point=base/f'{iteration}.json'
-                    ack=base/f'export-{iteration}.json'
-                    if ack.exists() and read(ack).get('status')=='delivered':
-                        continue
-                    if not point.exists():
-                        status='pending'
-                        continue
-                    if max_runs is not None and processed >= max_runs:
-                        return 'pending'
-                    processed += 1
-                    values=read(point)
-                    rows={r['instance_id']:r for r in values['records']}
-                    run_id=digest([root.name,split['sha256'],replicate,arm,iteration])[:32]
-                    def task(*,item,**kwargs):
-                        i=item['input']['instance_id']
-                        submission=base/f'batch-{iteration}'/'submissions'/f'{i}.sql'
-                        return {'sql':submission.read_text() if submission.exists() and cfg['logging_mode']=='content' else None,
-                            'evaluation_id':rows[i]['evaluation_id'], 'solver_trace_id':rows[i].get('trace_id'),
-                            'task_id':i}
-                    def evaluate(*,output,**kwargs):
-                        row=rows[output['task_id']]
-                        return Evaluation(name='correctness',value=row['score'])
-                    try:
-                        import time
-                        from datetime import datetime, timezone
-                        query = dict(id=run_id,from_start_time=datetime(2020,1,1,tzinfo=timezone.utc),limit=1)
-                        found = client.api.experiments.list(**query)
-                        if any(e.id==run_id for e in found.data):
-                            save(ack,{'status':'delivered','experiment_id':run_id})
-                            continue
-                        prior = read(ack) if ack.exists() else {}
-                        if time.time()-prior.get('submitted_at',0) < 60:
-                            status='pending'
-                            continue
-                        save(ack,{'status':'pending','experiment_id':run_id,'submitted_at':time.time()})
-                        result=client.run_experiment(name=f'{root.name}:split-{split["seed"]}',
-                            run_name=f'{replicate}:{arm}:{iteration}',experiment_id=run_id,
-                            data=data,task=task,evaluators=[evaluate],max_concurrency=1,
-                            metadata={'split_hash':split['sha256'],'replicate_id':str(replicate),
-                                'arm':arm,'checkpoint_iteration':str(iteration),'dataset_version':digest(data),'replay':'saved_predictions'})
-                        client.flush()
-                        # Query the experiment API to distinguish local completion from delivery.
-                        from datetime import datetime, timezone
-                        found=client.api.experiments.list(id=run_id, from_start_time=datetime(2020,1,1,tzinfo=timezone.utc),limit=1)
-                        if not any(e.id == run_id for e in found.data):
-                            raise RuntimeError('Experiment not yet visible on server')
-                        save(ack,{'status':'delivered','experiment_id':run_id,
-                            'url':getattr(result,'experiment_url',None)})
-                    except Exception as exc:
-                        status='pending'
-                        save(ack,{**(read(ack) if ack.exists() else {}),'status':'pending','experiment_id':run_id,'error':str(exc)})
+    cfg = read(root/'config.json')
+    targets = [t for t in holdout_exports(root, cfg)
+               if not t.ack.exists() or read(t.ack).get('status') != 'delivered']
+    if not targets:
+        return 'delivered'
+    evaluator = (Evaluator(Path(read(root/'manifest.json')['data_dir']))
+                 if cfg['logging_mode'] == 'content' else None)
+    splits = {s['seed']: s for s in read(root/'split.json')}
+    data_by_seed = {}
+    status = 'delivered'
+    processed = 0
+    for target in targets:
+        if not target.result.exists():
+            status = 'pending'
+            continue
+        if max_runs is not None and processed >= max_runs:
+            return 'pending'
+        processed += 1
+        split = splits[target.seed]
+        if target.seed not in data_by_seed:
+            data_by_seed[target.seed] = replay_data(split, evaluator)
+        data = data_by_seed[target.seed]
+        rows = {r['instance_id']: r for r in read(target.result)['records']}
+        run_id = digest([root.name, split['sha256'], target.replicate, target.arm, target.key])[:32]
+        def task(*, item, **kwargs):
+            i = item['input']['instance_id']
+            submission = target.submissions/f'{i}.sql'
+            return {'sql': submission.read_text() if evaluator and submission.exists() else None,
+                    'evaluation_id': rows[i]['evaluation_id'], 'solver_trace_id': rows[i].get('trace_id'),
+                    'task_id': i}
+        def evaluate(*, output, **kwargs):
+            return Evaluation(name='correctness', value=rows[output['task_id']]['score'])
+        try:
+            query = dict(id=run_id, from_start_time=datetime(2020, 1, 1, tzinfo=timezone.utc), limit=1)
+            def visible():
+                return any(e.id == run_id for e in client.api.experiments.list(**query).data)
+            if visible():
+                save(target.ack, {'status': 'delivered', 'experiment_id': run_id})
+                continue
+            prior = read(target.ack) if target.ack.exists() else {}
+            if time.time() - prior.get('submitted_at', 0) < 60:
+                status = 'pending'
+                continue
+            save(target.ack, {'status': 'pending', 'experiment_id': run_id, 'submitted_at': time.time()})
+            meta = {'split_hash': split['sha256'], 'replicate_id': str(target.replicate), 'arm': target.arm,
+                    'checkpoint_iteration': str(target.rounds[0]), 'dataset_version': digest(data),
+                    'replay': 'saved_predictions'}
+            if isinstance(target.key, str):
+                meta.update(agent_hash=target.key, checkpoint_rounds=','.join(map(str, target.rounds)))
+            result = client.run_experiment(name=f'{root.name}:split-{target.seed}',
+                run_name=f'{target.replicate}:{target.arm}:{target.key}', experiment_id=run_id,
+                data=data, task=task, evaluators=[evaluate], max_concurrency=1, metadata=meta)
+            client.flush()
+            if not visible():
+                raise RuntimeError('Experiment not yet visible on server')
+            save(target.ack, {'status': 'delivered', 'experiment_id': run_id,
+                              'url': getattr(result, 'experiment_url', None)})
+        except Exception as exc:
+            status = 'pending'
+            save(target.ack, {**(read(target.ack) if target.ack.exists() else {}),
+                              'status': 'pending', 'experiment_id': run_id, 'error': str(exc)})
     return status
 
 

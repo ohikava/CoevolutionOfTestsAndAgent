@@ -16,7 +16,7 @@ from uuid import uuid4
 from sql_evolution.accounting import token_breakdown
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DEFAULT_DATA
-from sql_evolution.evaluation import Evaluator, summarize
+from sql_evolution.evaluation import Evaluator, solver_error_evaluation, summarize
 
 
 def validate_sql_context(context: dict) -> None:
@@ -136,8 +136,9 @@ async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http:
                     if (task_dir / "result.json").is_file():
                         record.update(json.loads((task_dir / "result.json").read_text()))
                     record.update(status="error", error=str(exc) or type(exc).__name__)
-                evaluation = evaluator.evaluate(task_id, record.get("answer")
-                    if record["status"] == "completed" else None)
+                    evaluation = solver_error_evaluation(task_id, exc)
+                else:
+                    evaluation = evaluator.evaluate(task_id, result["answer"])
                 record["evaluation"] = evaluation
                 with (batch_dir / "evaluation.jsonl").open("a") as output:
                     output.write(json.dumps(evaluation, ensure_ascii=False) + "\n")
@@ -151,7 +152,7 @@ async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http:
         summary["finished"] = len(results)
         summary["statuses"] = dict(Counter(r["status"] for r in results))
         evaluations = [r["evaluation"] for r in results if "evaluation" in r]
-        scoring = summarize(evaluations)
+        scoring = summarize(evaluations, selected=len(tasks))
         summary["correctness_evaluated"] = scoring["correctness_evaluated"]
         if not dry_run:
             summary["evaluation"] = scoring

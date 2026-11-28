@@ -152,7 +152,7 @@ def deliver_spans(root, client, *, max_files=20, post=None):
 
 
 def sync_once(root,client):
-    from sql_evolution.tracing import deliver_outbox
+    from sql_evolution.tracing import deliver_outbox, holdout_exports
     spans = deliver_spans(root,client)
     state = read(root/'state.json') if (root/'state.json').exists() else {}
     # Experiment replay is retrospective and is not allowed ahead of the barrier.
@@ -163,10 +163,9 @@ def sync_once(root,client):
     status['pending_spans'] = spans
     status['pending_experiments'] = None
     if include_experiments:
-        cfg=read(root/'config.json')
-        expected=len(cfg['split_seeds'])*cfg['replicates']*len(cfg['arms'])*len(cfg['checkpoint_iterations'])
-        delivered=sum(read(p).get('status')=='delivered' for p in root.rglob('holdout/export-*.json'))
-        status['pending_experiments']=max(0,expected-delivered)
+        targets = holdout_exports(root, read(root/'config.json'))
+        status['pending_experiments'] = sum(
+            not t.ack.exists() or read(t.ack).get('status') != 'delivered' for t in targets)
     if not include_experiments and not spans and not status.get('pending_scores') and not status.get('pending_events'):
         status['telemetry_status']='caught_up'
     if spans:

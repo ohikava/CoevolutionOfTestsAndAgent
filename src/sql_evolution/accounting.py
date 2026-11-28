@@ -14,6 +14,37 @@ def execution_usage(result):
             'cost_status': 'known' if complete else 'unknown'}
 
 
+def execution_record(directory, meta):
+    path = directory / 'result.json'
+    if not path.exists():
+        path=directory/'pi/result.json'
+    try:
+        result = read(path) if path.exists() else {}
+    except json.JSONDecodeError:
+        result = {'status':'uncertain','usage_partial':True}
+    # Recover partial usage directly from RPC events, never from batch summaries.
+    from sql_evolution.pi import _recover_usage
+    events_dir=directory/"pi" if (directory/"pi/events.jsonl").exists() else directory
+    _recover_usage(events_dir, result)
+    sql_calls = 0
+    for name in ('sql-tools.jsonl', 'generator-tools.jsonl'):
+        log = directory/name
+        if not log.exists():
+            log=directory/'pi'/name
+        if log.exists():
+            for line in log.read_text().splitlines():
+                try:
+                    event=json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                sql_calls += event.get('sql_requests', int(event.get('tool') in ('execute_sql','submit_sql')))
+    return {**meta, 'status': result.get('status', 'uncertain'),
+        **execution_usage(result),
+        'trace_id': result.get('trace_id'), 'artifact_path': str(directory),
+        'tool_calls': result.get('tool_calls', 0), 'sql_calls':sql_calls,
+        'model_calls_observed': result.get('turns', 0)}
+
+
 def collect(root, *, publish=True):
     records = []
     seen = set()
@@ -22,35 +53,7 @@ def collect(root, *, publish=True):
         if meta["execution_id"] in seen:
             raise ValueError("Duplicate execution ID in ledger")
         seen.add(meta["execution_id"])
-        directory = marker.parent
-        path = directory / 'result.json'
-        if not path.exists():
-            path=directory/'pi/result.json'
-        try:
-            result = read(path) if path.exists() else {}
-        except json.JSONDecodeError:
-            result = {'status':'uncertain','usage_partial':True}
-        # Recover partial usage directly from RPC events, never from batch summaries.
-        from sql_evolution.pi import _recover_usage
-        events_dir=directory/"pi" if (directory/"pi/events.jsonl").exists() else directory
-        _recover_usage(events_dir, result)
-        sql_calls = 0
-        for name in ('sql-tools.jsonl', 'generator-tools.jsonl'):
-            log = directory/name
-            if not log.exists():
-                log=directory/'pi'/name
-            if log.exists():
-                for line in log.read_text().splitlines():
-                    try:
-                        event=json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    sql_calls += event.get('sql_requests', int(event.get('tool') in ('execute_sql','submit_sql'))) 
-        records.append({**meta, 'status': result.get('status', 'uncertain'),
-            **execution_usage(result),
-            'trace_id': result.get('trace_id'), 'artifact_path': str(directory),
-            'tool_calls': result.get('tool_calls', 0), 'sql_calls':sql_calls,
-            'model_calls_observed': result.get('turns', 0)})
+        records.append(execution_record(marker.parent, meta))
     if publish:
         save(root / 'ledger.json', records)
     return records

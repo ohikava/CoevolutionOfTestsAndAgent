@@ -18,8 +18,8 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 import test_experiment as protocol
-from sql_evolution.datasets import read
-from sql_evolution.telemetry import LocalSpanExporter, deliver_spans, run_sender, start_sender
+from sql_evolution.datasets import digest, read, save
+from sql_evolution.telemetry import LocalSpanExporter, deliver_spans, run_sender, start_sender, sync_once
 from sql_evolution.tracing import enqueue_scores, deliver_outbox, shared_client, tracing_client
 
 
@@ -65,6 +65,53 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
         request = ExportTraceServiceRequest()
         request.ParseFromString(next((self.root/'span-outbox').glob('*.pb')).read_bytes())
         self.assertEqual(request.resource_spans[0].scope_spans[0].spans[0].trace_id.hex(),trace_id)
+
+    def test_completed_pilot_has_no_holdout_exports(self):
+        save(self.root/'state.json', {'status': 'complete', 'training_frozen': True})
+        save(self.root/'config.json', {'training_only': True, 'arms': ['gepa','gepa_dynamic']})
+        client = MagicMock()
+        status = sync_once(self.root, client)
+        self.assertEqual(status['pending_experiments'], 0)
+        self.assertEqual(status['telemetry_status'], 'delivered')
+        client.run_experiment.assert_not_called()
+
+    def test_gepa_replays_each_frozen_hash_once_per_arm(self):
+        arms = ['gepa', 'gepa_dynamic']
+        cfg = {'training_only': False, 'replicates': 1, 'split_seeds': [42],
+               'arms': arms, 'logging_mode': 'metadata'}
+        save(self.root/'config.json', cfg)
+        save(self.root/'manifest.json', {'data_dir': str(self.root/'unused')})
+        save(self.root/'split.json', [{'seed': 42, 'sha256': 'split', 'holdout': [{'instance_id': 'local001'}]}])
+        frozen = []
+        for arm in arms:
+            frozen.append({'split_seed': 42, 'split_sha256': 'split', 'replicate_id': 0, 'arm': arm,
+                           'versions': {'0': {'agent_hash': 'aaa'}, '1': {'agent_hash': 'bbb'}},
+                           'points': [{'iteration': n, 'candidate_id': min(n, 1)} for n in range(3)]})
+            for sha in ('aaa', 'bbb'):
+                path = self.root/'split-42/replicate-0'/arm/'holdout'/sha
+                save(path/'result.json', {'agent_hash': sha, 'records': [{'instance_id': 'local001',
+                     'evaluation_id': arm + sha, 'score': 1, 'trace_id': 'solver'}]})
+        save(self.root/'holdout-plan.json', frozen)
+        save(self.root/'state.json', {'status': 'complete', 'training_frozen': True,
+                                     'holdout_plan_sha256': digest(frozen)})
+        sent = set()
+        evaluated = set()
+        client = MagicMock()
+        client.api.experiments.list.side_effect = lambda id, **kw: SimpleNamespace(
+            data=[SimpleNamespace(id=id)] if id in sent else [])
+        def replay(*, task, data, evaluators, experiment_id, **kwargs):
+            self.assertEqual(data[0]['input'], {'instance_id': 'local001'})
+            output = task(item=data[0])
+            self.assertIsNone(output['sql'])
+            self.assertEqual(evaluators[0](output=output).value, 1)
+            evaluated.add(output['evaluation_id'])
+            sent.add(experiment_id)
+            return SimpleNamespace(experiment_url='local')
+        client.run_experiment.side_effect = replay
+        for remaining in (3, 2, 1, 0, 0):
+            self.assertEqual(sync_once(self.root, client)['pending_experiments'], remaining)
+        self.assertEqual(evaluated, {arm + sha for arm in arms for sha in ('aaa', 'bbb')})
+        self.assertEqual(client.run_experiment.call_count, 4)
 
     def test_scores_use_one_flush_and_bulk_confirmation_per_batch(self):
         for i in range(7):

@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from sql_evolution.evaluation import Evaluator, compare_tables, evaluate_run, read_table
+from sql_evolution.evaluation import Evaluator, compare_rows, compare_tables, evaluate_run, read_table
 
 
 class EvaluationTests(unittest.TestCase):
@@ -85,6 +85,22 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(Evaluator(self.root).evaluate('local001', 'SELECT id FROM items WHERE 0')['score'], 1)
         self.configure('answer\n0\n')
         self.assertEqual(Evaluator(self.root).evaluate('local001', 'SELECT NULL')['score'], 1)
+
+    def test_oversized_answer_known_to_exceed_all_references_is_incorrect(self):
+        self.configure('answer\n1\n2\n')
+        result = Evaluator(self.root, max_rows=2).evaluate('local001', 'SELECT id FROM items')
+        self.assertEqual((result['status'], result['score']), ('incorrect', 0))
+
+    def test_synthetic_numeric_equality_preserves_sqlite_storage_classes(self):
+        service = Evaluator(self.root).service
+        def query(sql):
+            return service.query('demo', sql)
+        self.assertTrue(compare_rows(query('SELECT SUM(id), 0 FROM items'),
+                                     query('SELECT TOTAL(id), -0.0 FROM items')))
+        self.assertFalse(compare_rows(query("SELECT '5'"), query('SELECT 5')))
+        self.assertFalse(compare_rows(query('SELECT 9007199254740993'), query('SELECT 9007199254740992.0')))
+        self.assertTrue(compare_rows(query("SELECT X'41'"), query("SELECT X'41'")))
+        self.assertFalse(compare_rows(query("SELECT X'41'"), query("SELECT 'A'")))
 
     def test_full_result_beyond_http_preview_limit(self):
         with sqlite3.connect(self.db) as conn:

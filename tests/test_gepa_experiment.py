@@ -12,7 +12,6 @@ from unittest.mock import patch
 from sql_evolution.datasets import make_split, read, save
 from sql_evolution.experiment import Experiment, configuration, prepare
 from sql_evolution.gepa_experiment import GEPAAdapter, candidate_texts, decode_candidate, run_pairs
-from sql_evolution.gepa_reporting import budget_points
 from sql_evolution.tracing import experiment_context
 
 
@@ -50,7 +49,8 @@ def prepare_fixture(tmp_path):
             if injected['phase'] == meta['phase'] and injected['arm'] in (None, meta['arm']):
                 injected['phase'] = None
                 raise RuntimeError('offline provider unavailable')
-            usage = {'totalTokens': 10, 'cost': {'total': .01}}
+            usage = {'input': 4, 'output': 3, 'cacheRead': 2, 'cacheWrite': 1,
+                     'totalTokens': 10, 'cost': {'total': .01}}
             if role == 'agent':
                 assert 'reference_sql' not in message
                 fixed = 'preserve all duplicates' in kwargs['agent_version']['prompt']
@@ -170,7 +170,7 @@ class GEPAExperimentTests(unittest.TestCase):
 
     def test_two_pairs_share_model_slots_and_freeze_before_holdout(self):
         root, _, _, _, experiment = self.fixture()(
-            'budget_checkpoints_usd = [0.15, 0.30, 0.50]\nmax_parallel_pairs = 2\nmax_concurrent_model_calls = 4\n',
+            'max_parallel_pairs = 2\nmax_concurrent_model_calls = 4\n',
             replicates=2)
 
         async def exercise():
@@ -210,7 +210,7 @@ class GEPAExperimentTests(unittest.TestCase):
 
     def test_gepa_offline_protocol(self):
         root, split, calls, _, experiment = self.fixture()(
-            'budget_checkpoints_usd = [0.15, 0.30, 0.50]\nmax_concurrent_model_calls = 2\n')
+            'max_concurrent_model_calls = 2\n')
         tasks = split['train_initial'] + split['valset'] + split['holdout']
         assert make_split(tasks)['holdout'] == split['holdout']
         assert len(set(sum(split['ids'].values(), []))) == len(tasks)
@@ -287,7 +287,7 @@ class GEPAExperimentTests(unittest.TestCase):
 
 
     def check_resume(self, crash):
-        root, split, calls, injected, experiment = self.fixture()('budget_checkpoints_usd = [0.15, 0.30, 0.50]\n')
+        root, split, calls, injected, experiment = self.fixture()()
         dynamic = root/'split-42/replicate-0/gepa_dynamic'
         with ExitStack() as stack:
             if crash == 'before_admission':
@@ -334,18 +334,37 @@ class GEPAExperimentTests(unittest.TestCase):
             assert any(r['cost_status'] == 'unknown' for r in read(root/'ledger.json'))
 
 
-    def test_budget_excludes_overshoot_and_marks_unknown(self):
-        root, _, _, _, experiment = self.fixture()('budget_checkpoints_usd = [0.02, 0.03, 0.035]\n')
-        result = asyncio.run(experiment().run())
-        assert all(a['reason'] == 'dollar_budget' and a['overspend_known_usd'] > 0 for a in result['arms'])
-        assert all(len(a['candidates']) == 1 for a in result['arms'])
-        baseline = {'candidate_id': 0, 'valset_accuracy': .5, 'training': {'known_cost_usd': .01, 'cost_usd': .01}}
-        unknown = {'candidate_id': 1, 'valset_accuracy': .9, 'training': {'known_cost_usd': .03, 'cost_usd': None}}
-        tie = {'candidate_id': 2, 'valset_accuracy': .5, 'training': {'known_cost_usd': .02, 'cost_usd': .02}}
-        trajectory = {'reason': 'round_limit', 'training': {'cost_usd': .04}}
-        points = budget_points([baseline, unknown, tie], [.019, .025, .03, .05], trajectory)
-        assert [p['candidate_id'] for p in points] == [0, 0, None, None]
-        assert points[-1]['status'] == 'unknown_cost' and points[-1]['search_ended_before_point']
+    def test_rounds_continue_and_select_versions_with_unknown_cost(self):
+        root, _, _, _, experiment = self.fixture()()
+        runner = experiment()
+        original = runner.role_runner
+
+        async def provider(role, message, **kwargs):
+            result = await original(role, message, **kwargs)
+            if role == 'reflection' and experiment_context.get()['iteration'] == 1:
+                result['usage'].pop('cost')
+            return result
+
+        runner.role_runner = provider
+        result = asyncio.run(runner.run())
+        assert all(a['reason'] == 'round_limit' for a in result['arms'])
+        assert result['pairs'][0]['primary']['iteration'] == 3
+        assert result['primary_pairs_complete'] == 1
+        assert result['mean_stability_delta'] == {'rounds': 0, 'cost_usd': None}
+        for arm in ('gepa', 'gepa_dynamic'):
+            directory = root/'split-42/replicate-0'/arm
+            baseline = read(directory/'versions/0000.json')
+            candidate = read(directory/'versions/0001.json')
+            assert baseline['training']['cost_usd'] == .01
+            assert baseline['training'] == baseline['iteration_cost']
+            assert candidate['training']['cost_usd'] is None
+            assert candidate['training']['known_cost_usd'] == .08
+            assert candidate['training']['tokens'] == 90
+            assert candidate['training']['token_breakdown'] == {
+                'input': 36, 'output': 27, 'cache_read': 18, 'cache_write': 9}
+            assert candidate['iteration_cost']['tokens'] == 80
+        assert all([p['candidate_id'] for p in a['points']] == [0, 1, 1, 1] for a in result['arms'])
+        assert (root/'holdout-by-round.svg').exists()
 
 
     def test_full_artifact_roundtrip(self):
@@ -363,7 +382,7 @@ class GEPAExperimentTests(unittest.TestCase):
 
     def test_pilot_leaves_holdout_for_main_experiment(self):
         root, _, calls, _, experiment = self.fixture()(
-            'budget_checkpoints_usd = [0.15, 0.30, 0.50]\ntraining_only = true\n')
+            'training_only = true\n')
         result = asyncio.run(experiment().run())
         assert result['training_only'] and result['status'] == 'complete'
         assert result['arms'][-1]['admission_rate'] == 1/3
@@ -374,7 +393,7 @@ class GEPAExperimentTests(unittest.TestCase):
         from sql_evolution.retries import RateLimitGate
 
         root, _, _, _, experiment = self.fixture()(
-            'budget_checkpoints_usd = [0.50]\nmax_concurrent_model_calls = 1\n')
+            'max_concurrent_model_calls = 1\n')
 
         async def exercise():
             runner = experiment()

@@ -9,6 +9,7 @@ import sys
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from sql_evolution.accounting import execution_usage, totals
 from sql_evolution.artifacts import load_version, validate_version, version_hash
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DEFAULT_DATA
@@ -139,7 +140,8 @@ async def optimize(batch_dir: Path, *, data_dir: Path = DEFAULT_DATA,
                                 optimizer_context=context, langfuse=langfuse)
         candidate = load_version(directory / "optimizer/candidate.json")
         (directory / "candidate.json").write_text(json.dumps(candidate, ensure_ascii=False, indent=2))
-        report.update(candidate_sha256=version_hash(candidate), optimizer_usage=result.get("usage", {}))
+        report.update(candidate_sha256=version_hash(candidate), optimizer_usage=result.get("usage", {}),
+                      creation_cost=totals([execution_usage(result)]))
         old = json.dumps(context["version"], ensure_ascii=False, indent=2).splitlines(True)
         new = json.dumps(candidate, ensure_ascii=False, indent=2).splitlines(True)
         (directory / "changes.diff").write_text("".join(difflib.unified_diff(old, new, fromfile="parent", tofile="candidate")))

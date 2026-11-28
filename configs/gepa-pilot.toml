@@ -7,4 +7,3 @@ max_metric_calls = 750
 generated_per_iteration = 1
 training_only = true
 max_concurrent_model_calls = 8
-budget_checkpoints_usd = [0.25, 0.50, 1.00, 2.00]

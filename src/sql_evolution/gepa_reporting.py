@@ -1,4 +1,4 @@
-"""Budget-aligned evaluation of frozen GEPA version artifacts."""
+"""Round-aligned evaluation of frozen GEPA version artifacts."""
 
 import csv
 import random
@@ -11,22 +11,16 @@ from sql_evolution.gepa_experiment import arm_dir, immutable, run_pairs
 from sql_evolution.reporting import chart, paired, stability, write_csv
 
 
-def budget_points(versions, budgets, trajectory):
+def round_points(versions, completed_rounds):
+    by_round = {}
+    for version in versions:
+        by_round.setdefault(version['iteration'], []).append(version)
     points = []
-    for budget in budgets:
-        eligible = [v for v in versions if v['training']['cost_usd'] is not None
-                    and v['training']['cost_usd'] <= budget]
-        best = max(eligible, key=lambda v: (v['valset_accuracy'], -v['candidate_id']), default=None)
-        uncertain = any(v['training']['cost_usd'] is None and v['training']['known_cost_usd'] <= budget
-                        and (best is None or (v['valset_accuracy'], -v['candidate_id']) >
-                             (best['valset_accuracy'], -best['candidate_id']))
-                        for v in versions)
-        status = 'unknown_cost' if uncertain else 'available' if best else 'no_version_within_budget'
-        points.append({'budget_usd': budget, 'status': status,
-                       'search_ended_before_point': trajectory['training']['cost_usd'] is not None
-                       and trajectory['training']['cost_usd'] < budget,
-                       'stop_reason': trajectory['reason'],
-                       'candidate_id': best['candidate_id'] if best and not uncertain else None})
+    best = versions[0]
+    for iteration in range(completed_rounds + 1):
+        best = max([best, *by_round.get(iteration, [])],
+                   key=lambda v: (v['valset_accuracy'], -v['candidate_id']))
+        points.append({'iteration': iteration, 'candidate_id': best['candidate_id']})
     return points
 
 
@@ -43,8 +37,8 @@ def freeze_plan(experiment, splits, plans):
             versions.append(version)
         if not versions or versions[0]['candidate_id'] != 0:
             raise ValueError('Missing baseline candidate')
-        points = budget_points(versions, experiment.cfg['budget_checkpoints_usd'], trajectory)
-        selected = {0, *(p['candidate_id'] for p in points if p['candidate_id'] is not None)}
+        points = round_points(versions, trajectory['completed_rounds'])
+        selected = {p['candidate_id'] for p in points}
         frozen.append({**plan, 'split_sha256': splits[plan['split_seed']]['sha256'],
                        'trajectory_sha256': digest(trajectory), 'points': points,
                        'versions': {str(v['candidate_id']): v for v in versions if v['candidate_id'] in selected}})
@@ -79,17 +73,6 @@ async def evaluate_frozen(experiment, splits, frozen):
             immutable(result_path, dict(agent_hash=sha, dataset_sha256=dataset['sha256'], records=records, score=score))
 
     await run_pairs(frozen, evaluate_arm, max_parallel_pairs=experiment.cfg['max_parallel_pairs'])
-
-
-def evaluate_stability(points, cfg):
-    result = stability(points, cfg['holdout_target_accuracy'], cfg['min_stable_checkpoints'])
-    result['stable_budget_usd'] = None
-    if result['stability_status'] == 'established':
-        for idx in range(len(points) - 1, -1, -1):
-            if points[idx]['score']['accuracy'] < cfg['holdout_target_accuracy']:
-                break
-            result['stable_budget_usd'] = points[idx]['budget_usd']
-    return result
 
 
 def overlap_audit(root, arm, split):
@@ -212,15 +195,14 @@ def report(experiment, splits, frozen):
             outputs[candidate['candidate_id']] = read(directory/'holdout'/sha/'result.json')
         points, evaluations = [], []
         for point in arm['points']:
-            candidate = arm['versions'].get(str(point['candidate_id']))
-            output = outputs.get(point['candidate_id'])
+            candidate = arm['versions'][str(point['candidate_id'])]
+            output = outputs[point['candidate_id']]
             evaluations.append(output)
-            points.append({**point, 'iteration': candidate['iteration'] if candidate else None,
-                           'agent_hash': candidate['agent_hash'] if candidate else None,
-                           'valset_accuracy': candidate['valset_accuracy'] if candidate else None,
-                           'training': candidate['training'] if candidate else None,
-                           'score': output['score'] if output else {'valid': False, 'accuracy': None}})
-        arm_stability = evaluate_stability(points, experiment.cfg)
+            points.append({**point, 'candidate_iteration': candidate['iteration'],
+                           'agent_hash': candidate['agent_hash'], 'valset_accuracy': candidate['valset_accuracy'],
+                           'training': candidate['training'], 'score': output['score']})
+        arm_stability = stability(points, experiment.cfg['holdout_target_accuracy'],
+                                  experiment.cfg['min_stable_checkpoints'])
         by_phase = cost_by_phase(ledger, arm)
         arms[(arm['split_seed'], arm['replicate_id'], arm['arm'])] = (evaluations, {
             'run_id': arm['run_id'], **trajectory, 'baseline': {'valset_accuracy': arm['versions']['0']['valset_accuracy'],
@@ -228,16 +210,15 @@ def report(experiment, splits, frozen):
             'holdout_cost': by_phase.get('checkpoint_holdout', totals([])),
             'cost_by_phase': by_phase,
             'points': points, 'overlaps': overlaps, **arm_stability,
-            'unique_checkpoint_versions': len({p['agent_hash'] for p in points if p['agent_hash']}),
+            'unique_checkpoint_versions': len({p['agent_hash'] for p in points}),
             'synthetic_solved_fraction': trajectory['synthetic_solved'] / trajectory['synthetic_admitted']
                 if trajectory['synthetic_admitted'] else None,
             'synthetic_reflected_fraction': trajectory['synthetic_reflected'] / trajectory['synthetic_admitted']
                 if trajectory['synthetic_admitted'] else None})
         series.append((arm['run_id'], [{**p, 'accuracy': p['score']['accuracy'],
-                       'stable': p['budget_usd'] == arm_stability['stable_budget_usd']} for p in points]))
+                       'stable': p['iteration'] == arm_stability['stable_iteration']} for p in points]))
 
     primary_rows, stability_deltas = [], []
-    budgets = experiment.cfg['budget_checkpoints_usd']
     for seed, split in splits.items():
         db_by_id = {t['instance_id']: t['db'] for t in split['holdout']}
         for replicate in range(experiment.cfg['replicates']):
@@ -245,16 +226,19 @@ def report(experiment, splits, frozen):
             right, b = arms[(seed, replicate, 'gepa_dynamic')]
             excluded = {o['matched_id'] for arm in (a, b) for o in arm['overlaps'] if o['matched_set'] == 'holdout'}
             checkpoints = []
-            for budget, pa, pb in zip(budgets, left, right, strict=True):
+            last_common_round = min(a['completed_rounds'], b['completed_rounds'])
+            for iteration in range(last_common_round + 1):
+                pa, pb = left[iteration], right[iteration]
                 stats, rows = pair_at(pa, pb, db_by_id, seed, excluded)
-                checkpoints.append({'budget_usd': budget, **stats})
-                per_task.extend({'split_seed': seed, 'replicate_id': replicate, 'budget_usd': budget, **r} for r in rows)
-                if budget == budgets[-1] and rows:
+                checkpoints.append({'iteration': iteration, **stats})
+                per_task.extend({'split_seed': seed, 'replicate_id': replicate, 'iteration': iteration, **r} for r in rows)
+                if iteration == last_common_round and rows:
                     primary_rows.append(rows)
             delta = None
             if all(arm['stability_status'] == 'established' for arm in (a, b)):
+                costs = [arm['training_cost_to_stability'] for arm in (a, b)]
                 delta = {'rounds': b['stable_iteration'] - a['stable_iteration'],
-                         'cost_usd': b['training_cost_to_stability'] - a['training_cost_to_stability']}
+                         'cost_usd': None if None in costs else costs[1] - costs[0]}
                 stability_deltas.append(delta)
             comparisons.append({'split_seed': seed, 'replicate_id': replicate, 'primary': checkpoints[-1],
                                 'checkpoints': checkpoints, 'stability_delta': delta,
@@ -270,15 +254,18 @@ def report(experiment, splits, frozen):
         with audit_path.open(newline='') as stream:
             audit = list(csv.DictReader(stream))
     runs = [arm for _, arm in arms.values()]
-    result = {'status': 'complete', 'primary_budget_usd': budgets[-1], 'pairs': comparisons, 'arms': runs,
+    cost_deltas = [d['cost_usd'] for d in stability_deltas if d['cost_usd'] is not None]
+    result = {'status': 'complete', 'pairs': comparisons, 'arms': runs,
               'primary_pairs_complete': len(primary_rows), 'planned_pairs': len(comparisons),
               'primary_delta_accuracy': (sum(p['primary']['delta_accuracy'] for p in comparisons
                                              if p['primary']['status'] == 'complete') / len(primary_rows)
                                          if primary_rows else None),
               'primary_uncertainty': cluster_interval(primary_rows),
               'stability_pairs': len(stability_deltas),
-              'mean_stability_delta': {k: sum(d[k] for d in stability_deltas) / len(stability_deltas)
-                                       for k in ('rounds', 'cost_usd')} if stability_deltas else None,
+              'mean_stability_delta': {
+                  'rounds': sum(d['rounds'] for d in stability_deltas) / len(stability_deltas),
+                  'cost_usd': sum(cost_deltas) / len(cost_deltas) if cost_deltas else None,
+              } if stability_deltas else None,
               'stability_rates': {name: sum(a['stability_status'] == 'established' for a in runs
                                            if a['run_id'].endswith(':' + name)) / len(comparisons)
                                   for name in experiment.cfg['arms']},
@@ -288,5 +275,5 @@ def report(experiment, splits, frozen):
     save(root/'summary.json', result)
     save(root/'paired-tasks.json', per_task)
     write_csv(root/'paired-tasks.csv', per_task)
-    chart(root/'holdout-by-budget.svg', series, 'GEPA holdout accuracy by optimization budget', 'budget_usd', 'accuracy')
+    chart(root/'holdout-by-round.svg', series, 'GEPA holdout accuracy by optimization round', 'iteration', 'accuracy')
     return result

@@ -9,6 +9,3 @@ max_metric_calls = 5000
 generated_per_iteration = 3
 max_concurrent_model_calls = 8
 max_parallel_pairs = 2
-
-# Provisional grid. Set the main experiment grid from the measured pilot costs.
-budget_checkpoints_usd = [1.0, 2.0, 4.0, 8.0]

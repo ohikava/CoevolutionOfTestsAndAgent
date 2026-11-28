@@ -699,7 +699,7 @@ The [experiment specification](docs/gepa-dynamic-experiment-spec.md) compares
 `gepa` on a fixed training set with `gepa_dynamic` on a training set that grows
 after accepted edits. Both arms use GEPA 0.1.4, the same paired search seed and
 a fixed validation set for version selection. Holdout evaluation starts after
-every trajectory and every budget checkpoint selection has been frozen.
+every trajectory and every round's checkpoint selection has been frozen.
 
 Both arms of a pair run concurrently. During training and holdout, the runner
 starts the next split and repeat as soon as a pair slot is free. The default
@@ -724,17 +724,21 @@ training costs without evaluating holdout. With `npm ci` complete and
 ./run-experiment.sh pilot --output-dir runs/gepa-pilot
 ```
 
-Use the pilot's per-phase costs and admission rate to set the provisional
-`budget_checkpoints_usd` in the main profile before preparing the paid run.
 The main profile optimizes the prompt, skill map and individual SQL tool
 descriptions. Use `./run-experiment.sh comparison` for the main run or
 `./run-experiment.sh resume runs/<run-id>` to continue an existing run with the
 same runtime. The GEPA engine state, round journals and admission records let
-the runner reuse confirmed results.
+the runner reuse confirmed results. Search is bounded by `max_iterations`
+and `max_metric_calls`.
 
 The main run writes `summary.json`, `paired-tasks.csv`,
-`holdout-by-budget.svg`, `ledger.json` and a `semantic-audit.csv` sample
-when synthetic cases were admitted. The highest configured budget is the
-primary comparison point. Unknown costs can leave a point incomplete. The
-report marks budget points reached after the search stopped and charges holdout
-evaluation separately.
+`holdout-by-round.svg`, `ledger.json` and a `semantic-audit.csv` sample
+when synthetic cases were admitted. Each round selects the best version so far
+on the validation set. The primary comparison uses the last completed round
+shared by the two arms. Holdout evaluation costs are recorded separately.
+
+Each `versions/<id>.json` records cumulative training usage through the
+candidate's validation in `training` and usage for that round in
+`iteration_cost`. Both contain `tokens`, a `token_breakdown` with input,
+output, cache reads and cache writes, and `cost_usd`. When cost data is
+incomplete, `cost_usd` is null and `known_cost_usd` preserves the available subtotal.

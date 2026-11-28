@@ -155,26 +155,23 @@ class GEPAAdapter:
     def costs(self):
         return totals(collect(self.root, publish=False))
 
-    @property
-    def budget(self):
-        return self.cfg['budget_checkpoints_usd'][-1]
-
-    def stage(self, directory, identity, action, *, baseline=False):
+    def stage(self, directory, identity, action):
         self.check()
         request = directory/'request.json'
         finished = directory/'completed-stage.json'
         if finished.exists() and not request.exists():
             raise ValueError(f'Missing stage request: {request}')
-        if not request.exists() and not baseline and self.costs()['known_cost_usd'] >= self.budget:
-            self.stop_reason = 'dollar_budget'
-            raise SearchStopped(self.stop_reason)
         immutable(request, identity)
         if finished.exists():
             result = read(finished)
             if result['request_sha256'] != digest(identity):
                 raise ValueError(f'Stage identity mismatch: {directory}')
             return result
-        result = {'request_sha256': digest(identity), 'result': action(), 'training': self.costs()}
+        output = action()
+        records = collect(self.root, publish=False)
+        result = {'request_sha256': digest(identity), 'result': output, 'training': totals(records)}
+        if identity.get('phase') == 'valset':
+            result['iteration_cost'] = totals([r for r in records if r.get('iteration') == self.round])
         save(finished, result)
         return result
 
@@ -215,7 +212,7 @@ class GEPAAdapter:
                 raise RuntimeError('GEPA batch did not return complete scores')
             return records
 
-        result = self.stage(directory, identity, batch_action, baseline=self.round == 0)
+        result = self.stage(directory, identity, batch_action)
         records = {r['instance_id']: r for r in result['result']}
         outputs = [records[i] for i in batch]
         cases = None
@@ -298,9 +295,11 @@ class GEPAAdapter:
         if set(scores) != self.validation_ids.ids.keys():
             raise ValueError('Incomplete GEPA valset')
         version = decode_candidate(event['candidate'], self.experiment.base, self.mode)
+        cost_snapshot = read(directory/'completed-stage.json')
         item = dict(candidate_id=idx, parent_ids=list(event['parent_ids']), iteration=round_number,
                     version=version, agent_hash=version_hash(version), valset_scores=scores,
-                    valset_accuracy=sum(scores.values()) / len(scores), training=read(directory/'completed-stage.json')['training'])
+                    valset_accuracy=sum(scores.values()) / len(scores), training=cost_snapshot['training'],
+                    iteration_cost=cost_snapshot['iteration_cost'])
         path = self.root/'versions'/f'{idx:04d}.json'
         immutable(path, item)
         self.candidates[idx] = digest(item)
@@ -478,11 +477,7 @@ class GEPAAdapter:
     def stop(self, state):
         self.check()
         self.engine_metric_calls = state.total_num_evals
-        next_round = self.root/'operations'/f'{state.i + 2:04d}'
-        replaying = next_round.exists() or (self.root/'rounds'/f'{state.i + 2:04d}.json').exists()
-        if not replaying and self.costs()['known_cost_usd'] >= self.budget:
-            self.stop_reason = 'dollar_budget'
-        elif state.total_num_evals >= self.cfg['max_metric_calls']:
+        if state.total_num_evals >= self.cfg['max_metric_calls']:
             self.stop_reason = 'metric_call_limit'
         elif state.i + 1 >= self.cfg['max_iterations']:
             self.stop_reason = 'round_limit'
@@ -495,23 +490,18 @@ class GEPAAdapter:
             raise ValueError('Missing confirmed GEPA engine checkpoint')
         engine_dir = self.state_path.parent
         engine_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            # Use GEPA's Pareto implementation with the same RNG as its epoch sampler.
-            # Holding both objects here lets the adapter checkpoint their search state.
-            with (engine_dir/'run_log.txt').open('a', encoding='utf-8') as stream:
-                optimize(candidate_texts(self.experiment.base, self.mode), self.train_ids, self.validation_ids,
-                         adapter=self, reflection_lm=self.reflect, run_dir=str(engine_dir), logger=SearchLogger(stream),
-                         callbacks=[self], stop_callbacks=self.stop, seed=self.plan['search_seed'],
-                         candidate_selection_strategy=ParetoCandidateSelector(self.rng), batch_sampler=self.sampler,
-                         frontier_type=self.cfg['frontier_type'], acceptance_criterion=self.cfg['acceptance_criterion'],
-                         module_selector=self.cfg['module_selector'], use_merge=self.cfg['use_merge'],
-                         val_evaluation_policy=self.cfg['val_evaluation_policy'],
-                         skip_perfect_score=self.cfg['skip_perfect_score'],
-                         max_metric_calls=self.cfg['max_metric_calls'], raise_on_exception=True)
-        except SearchStopped:
-            if self.stop_reason != 'dollar_budget':
-                raise
-            save(self.root/'budget-stop.json', {'iteration': self.round, **self.journal})
+        # Use GEPA's Pareto implementation with the same RNG as its epoch sampler.
+        # Holding both objects here lets the adapter checkpoint their search state.
+        with (engine_dir/'run_log.txt').open('a', encoding='utf-8') as stream:
+            optimize(candidate_texts(self.experiment.base, self.mode), self.train_ids, self.validation_ids,
+                     adapter=self, reflection_lm=self.reflect, run_dir=str(engine_dir), logger=SearchLogger(stream),
+                     callbacks=[self], stop_callbacks=self.stop, seed=self.plan['search_seed'],
+                     candidate_selection_strategy=ParetoCandidateSelector(self.rng), batch_sampler=self.sampler,
+                     frontier_type=self.cfg['frontier_type'], acceptance_criterion=self.cfg['acceptance_criterion'],
+                     module_selector=self.cfg['module_selector'], use_merge=self.cfg['use_merge'],
+                     val_evaluation_policy=self.cfg['val_evaluation_policy'],
+                     skip_perfect_score=self.cfg['skip_perfect_score'],
+                     max_metric_calls=self.cfg['max_metric_calls'], raise_on_exception=True)
         self.check()
         recovery = self.root/'recovery.json'
         if recovery.exists():
@@ -535,7 +525,7 @@ class GEPAAdapter:
         checkpoint = self.get_adapter_state()
         return dict(status='trained', reason=self.stop_reason or 'engine_stop', completed_rounds=self.completed,
                     engine_metric_calls=self.engine_metric_calls, logical_metric_calls=logical_calls,
-                    training=training, overspend_known_usd=max(0, training['known_cost_usd'] - self.budget),
+                    training=training,
                     final_train_sha256=self.train['sha256'], admissions=self.events,
                     generation_events=len(admissions), synthetic_proposed=proposed,
                     synthetic_admitted=len(synthetics), synthetic_solved=len(synthetics & solved),

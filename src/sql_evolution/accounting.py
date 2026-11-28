@@ -4,6 +4,16 @@ import math
 from sql_evolution.datasets import read, save
 
 
+def execution_usage(result):
+    usage = result.get('usage', {})
+    subtotal = usage.get('cost', {}).get('total')
+    complete = (subtotal is not None and usage.get('cost_complete', True)
+                and result.get('status') == 'completed' and not result.get('usage_partial'))
+    return {'usage': usage, 'usage_status': 'complete' if complete else 'partial_or_unknown',
+            'cost_usd': subtotal if complete else None, 'known_cost_usd': subtotal or 0,
+            'cost_status': 'known' if complete else 'unknown'}
+
+
 def collect(root, *, publish=True):
     records = []
     seen = set()
@@ -24,10 +34,6 @@ def collect(root, *, publish=True):
         from sql_evolution.pi import _recover_usage
         events_dir=directory/"pi" if (directory/"pi/events.jsonl").exists() else directory
         _recover_usage(events_dir, result)
-        usage = result.get('usage', {})
-        subtotal = usage.get('cost', {}).get('total')
-        complete = usage.get('cost_complete', subtotal is not None) and result.get('status') == 'completed' and not result.get('usage_partial')
-        cost = subtotal if complete else None
         sql_calls = 0
         for name in ('sql-tools.jsonl', 'generator-tools.jsonl'):
             log = directory/name
@@ -41,8 +47,7 @@ def collect(root, *, publish=True):
                         continue
                     sql_calls += event.get('sql_requests', int(event.get('tool') in ('execute_sql','submit_sql'))) 
         records.append({**meta, 'status': result.get('status', 'uncertain'),
-            'usage': usage, 'usage_status':'complete' if complete else 'partial_or_unknown',
-            'cost_usd': cost, 'known_cost_usd': subtotal or 0, 'cost_status': 'known' if cost is not None else 'unknown',
+            **execution_usage(result),
             'trace_id': result.get('trace_id'), 'artifact_path': str(directory),
             'tool_calls': result.get('tool_calls', 0), 'sql_calls':sql_calls,
             'model_calls_observed': result.get('turns', 0)})
@@ -51,12 +56,21 @@ def collect(root, *, publish=True):
     return records
 
 
+def token_breakdown(records):
+    return {
+        name: sum(r.get('usage', {}).get(key, 0) for r in records)
+        for name, key in (('input', 'input'), ('output', 'output'),
+                          ('cache_read', 'cacheRead'), ('cache_write', 'cacheWrite'))
+    }
+
+
 def totals(records):
     known = math.fsum(r.get('known_cost_usd', r.get('cost_usd') or 0) for r in records)
     unknown = sum(r.get('cost_usd') is None for r in records)
     return {'cost_usd': None if unknown else known, 'known_cost_usd': known,
             'unknown_executions': unknown, 'executions': len(records),
             'tokens': sum(r.get('usage', {}).get('totalTokens', 0) for r in records),
+            'token_breakdown': token_breakdown(records),
             'model_calls_observed': sum(r.get('model_calls_observed', 0) for r in records),
             'wall_seconds': sum(r.get('duration_seconds', 0) for r in records),
             'sql_calls': sum(r.get('sql_calls', 0) for r in records)}

@@ -12,6 +12,7 @@ import sys
 import time
 from uuid import uuid4
 
+from sql_evolution.accounting import token_breakdown
 from sql_evolution.agent import run_sample, task_message, validate_sql_context
 from sql_evolution.artifacts import load_version, version_hash
 from sql_evolution.generator import generate
@@ -110,6 +111,7 @@ async def run_synthetic(generation_dir: Path, *, agent_version: dict,
             accuracy=correct / scored if scored else None,
             cost_usd=sum(r.get('usage', {}).get('cost', {}).get('total', 0) for r in records),
             total_tokens=sum(r.get('usage', {}).get('totalTokens', 0) for r in records),
+            token_breakdown=token_breakdown(records),
             elapsed_seconds=round(time.monotonic() - started, 2))
         (output_dir / 'summary.json').write_text(json.dumps(summary, indent=2))
     return summary

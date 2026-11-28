@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 from uuid import uuid4
 
+from sql_evolution.accounting import token_breakdown
 from sql_evolution.pi import ROOT, run_role
 from sql_evolution.sql_server import DEFAULT_DATA
 from sql_evolution.evaluation import Evaluator, summarize
@@ -152,6 +153,7 @@ async def run_sample(*, data_dir: Path = DEFAULT_DATA, service_url: str = "http:
             summary["evaluation"] = scoring
             (batch_dir / "evaluation-summary.json").write_text(json.dumps(scoring, indent=2))
         summary["total_tokens"] = sum(r.get("usage", {}).get("totalTokens", 0) for r in results)
+        summary["token_breakdown"] = token_breakdown(results)
         summary["cost_usd"] = sum(r.get("usage", {}).get("cost", {}).get("total", 0) for r in results)
         (batch_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     return summary

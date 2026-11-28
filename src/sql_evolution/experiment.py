@@ -45,7 +45,7 @@ GEPA_ARMS = ['gepa', 'gepa_dynamic']
 GEPA_MODEL_CONCURRENCY = 8
 GEPA_DEFAULTS = dict(validation_fraction=.20, gepa_components='full',
                      reflection_minibatch_size=3, max_metric_calls=5000, training_only=False,
-                     training_protocol='budget', update_policy='strict_improvement',
+                     training_protocol='rounds', update_policy='strict_improvement',
                      max_concurrent_model_calls=GEPA_MODEL_CONCURRENCY, max_parallel_pairs=2)
 GEPA_SEARCH = dict(candidate_selection_strategy='pareto', frontier_type='instance',
                    acceptance_criterion='strict_improvement', val_evaluation_policy='full_eval',
@@ -68,7 +68,7 @@ def configuration(path):
     supplied = tomllib.loads(Path(path).read_text())
     is_gepa = supplied.get('arms') == GEPA_ARMS
     defaults = {**DEFAULTS, **GEPA_DEFAULTS, **GEPA_SEARCH, 'failure_policy': 'strict'} if is_gepa else DEFAULTS
-    unknown = set(supplied) - set(defaults) - ({'budget_checkpoints_usd', 'data_dir'} if is_gepa else {'data_dir'})
+    unknown = set(supplied) - set(defaults) - {'data_dir'}
     if unknown:
         raise ValueError(f'Unknown configuration fields: {sorted(unknown)}')
     cfg = {**defaults, **supplied}
@@ -77,11 +77,6 @@ def configuration(path):
             or cfg['update_policy'] != defaults['update_policy']):
         raise ValueError('Invalid paired comparison profile')
     if is_gepa:
-        budgets = cfg.get('budget_checkpoints_usd')
-        if (not isinstance(budgets, list) or not budgets
-                or any(type(b) not in (int, float) or not math.isfinite(b) or b <= 0 for b in budgets)
-                or sorted(set(budgets)) != budgets):
-            raise ValueError('GEPA requires increasing positive budget_checkpoints_usd')
         if (cfg['split_mode'] != 'task' or cfg['train_fraction'] != .8
                 or type(cfg['validation_fraction']) not in (int, float)
                 or not 0 < cfg['validation_fraction'] < 1
@@ -545,9 +540,10 @@ class Experiment:
                 await self.recovery_wait(exc, meta, directory)
 
 
-    def training_totals(self, meta):
-        return totals([r for r in collect(self.root) if all(r.get(k)==meta[k] for k in ('split_seed','replicate_id','arm'))
-                       and r.get('phase') != 'checkpoint_holdout'])
+    def training_records(self, meta):
+        return [r for r in collect(self.root, publish=False)
+                if all(r.get(k) == meta[k] for k in ('split_seed', 'replicate_id', 'arm'))
+                and r.get('phase') != 'checkpoint_holdout']
 
     async def review_candidate(self, candidate, context, directory, meta, service, stage_errors, identities=None):
         """A rejection is repair feedback; provider 403s never become content decisions."""
@@ -828,10 +824,11 @@ class Experiment:
             dataset = snapshot(split['train'])
             batch = root/'initial-train'
             records, score = await self.batch(dataset, version, batch, {**meta,'iteration':0,'phase':'initial_train'})
-            checkpoint = dict(iteration=0, version=version, dataset=dataset, batch=str(batch), score=score,
-                training=self.training_totals(meta), update_status='initial', optimizer_calls=0, applied=0, unchanged=0)
             cp_path = root/'checkpoints/0.json'
             if not cp_path.exists():
+                training = totals(self.training_records(meta))
+                checkpoint = dict(iteration=0, version=version, dataset=dataset, batch=str(batch), score=score,
+                    training=training, iteration_cost=training, update_status='initial', optimizer_calls=0, applied=0, unchanged=0)
                 save(cp_path, checkpoint)
             optimizer_calls = applied = unchanged = 0
             for iteration in range(1,self.cfg['max_iterations']+1):
@@ -881,6 +878,10 @@ class Experiment:
                                 'evidence_origin':'harness_train_failure_ids; no model diagnosis available',
                                 'completion_status':optimizer_outcome['status'], 'error':str(exc)}
                         optimizer_outcome.update(candidate=candidate,optimization=optimization)
+                        optimizer_outcome['creation_cost'] = totals([
+                            r for r in self.training_records(meta)
+                            if r.get('iteration') == iteration and r['role'] == 'optimizer'
+                        ])
                         save(optimizer_outcome_path,optimizer_outcome)
                     save(directory/'optimization.json', optimization)
                     (directory/'changes.diff').write_text(''.join(difflib.unified_diff(json.dumps(version,indent=2).splitlines(True),json.dumps(candidate,indent=2).splitlines(True))))
@@ -904,7 +905,8 @@ class Experiment:
                     batch = directory/'extended-train'
                     records, score = await self.batch(dataset, version, batch, {**meta,'iteration':iteration,'phase':'train_extension'},cached)
                 persist_snapshot(self.root/'datasets', dataset)
-                optimizer_calls=sum(r['role']=='optimizer' for r in collect(self.root) if all(r.get(k)==meta[k] for k in ('split_seed','replicate_id','arm')))
+                training = self.training_records(meta)
+                optimizer_calls = sum(r['role'] == 'optimizer' for r in training)
                 applied += status=='applied'
                 unchanged += status=='unchanged'
                 checkpoint = dict(iteration=iteration, version=version, agent_hash=version_hash(version), dataset=dataset,
@@ -916,7 +918,8 @@ class Experiment:
                     generation_errors=admission.get('stage_errors',[]),
                     candidate_repairs=admission.get('repair_attempts',0), repaired_admitted=admission.get('repaired_admitted',0),
                     generated=admission['generated'], admitted=len(admission['admitted']), rejected=len(admission['rejected']),
-                    training=self.training_totals(meta), optimizer_calls=optimizer_calls, applied=applied, unchanged=unchanged)
+                    training=totals(training), iteration_cost=totals([r for r in training if r.get('iteration') == iteration]),
+                    optimizer_calls=optimizer_calls, applied=applied, unchanged=unchanged)
                 save(path, checkpoint)
                 from sql_evolution.tracing import enqueue_event
                 event={k:v for k,v in checkpoint.items() if k not in ('version','dataset')}

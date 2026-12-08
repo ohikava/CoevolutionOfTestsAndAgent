@@ -12,7 +12,9 @@ Usage:
   ./run-experiment.sh s3-pull [RUN_NAME | --all] [--workers N]
 
 Use --output-dir DIR to name a new run, --dry-run to prepare it without model
-calls, or --langfuse to enable telemetry. Paths are relative to the repository.
+calls, --langfuse to enable telemetry, or --s3-sync (with optional
+--s3-sync-interval SECONDS) to auto-pull missing resume runs and periodically
+push progress to S3. Paths are relative to the repository.
 EOF
 }
 

@@ -1318,8 +1318,13 @@ class Experiment:
 async def launch(args):
     if args.upgrade_runner and not args.resume:
         raise ValueError('--upgrade-runner requires --resume')
+    s3_sync = bool(getattr(args, 's3_sync', False))
+    s3_sync_interval = getattr(args, 's3_sync_interval', 300.0)
     if args.resume:
         directory=args.resume.resolve()
+        if s3_sync:
+            from sql_evolution.s3 import pull_if_missing
+            pull_if_missing(directory)
         if args.config and configuration(args.config) != read(directory/'config.json'):
             raise ValueError('Resume configuration differs')
     else:
@@ -1332,10 +1337,12 @@ async def launch(args):
         else:
             prepare(directory, cfg, data_dir, config_source=source)
     cfg = read(directory/'config.json')
-    if 'dataset_percentages' in cfg:
-        await run_sizes(directory, cfg, args)
-    else:
-        await run_prepared(directory, args)
+    from sql_evolution.s3 import periodic_s3_sync
+    async with periodic_s3_sync(directory, enabled=s3_sync and not args.dry_run, interval=s3_sync_interval):
+        if 'dataset_percentages' in cfg:
+            await run_sizes(directory, cfg, args)
+        else:
+            await run_prepared(directory, args)
 
 
 def size_directory(directory, percent):
@@ -1501,6 +1508,10 @@ def main():
     parser.add_argument('--service-url')
     parser.add_argument('--dry-run',action='store_true')
     parser.add_argument('--langfuse',action='store_true')
+    parser.add_argument('--s3-sync',action='store_true',
+                        help='Auto-pull missing resume runs from S3 and periodically push progress to S3')
+    parser.add_argument('--s3-sync-interval',type=float,default=300.0,
+                        help='Seconds between periodic S3 uploads when --s3-sync is enabled (default: 300)')
     args=parser.parse_args()
     try:
         asyncio.run(launch(args))

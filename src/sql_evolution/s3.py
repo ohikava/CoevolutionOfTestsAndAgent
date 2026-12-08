@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import os
@@ -201,6 +203,77 @@ def pull_run(client, cfg: S3Config, run_name: str, runs_root: Path = DEFAULT_RUN
                 total_bytes += fut.result()
                 downloaded += 1
     return {"downloaded": downloaded, "skipped": skipped, "bytes": total_bytes}
+
+
+def pull_if_missing(run_dir: Path, *, workers: int = 16) -> dict[str, int] | None:
+    """Download a run from S3 if its local config.json does not exist yet."""
+    target = Path(run_dir).resolve()
+    if (target / "config.json").exists():
+        return None
+    cfg = load_config()
+    client = make_client(cfg)
+    stats = pull_run(client, cfg, target.name, target.parent, workers=workers)
+    print(
+        f"[s3-sync] pulled {target.name}: downloaded={stats['downloaded']} "
+        f"skipped={stats['skipped']} bytes={stats['bytes']}",
+        flush=True,
+    )
+    return stats
+
+
+@asynccontextmanager
+async def periodic_s3_sync(
+    run_dir: Path,
+    *,
+    enabled: bool = True,
+    interval: float = 300.0,
+    workers: int = 16,
+    push_fn=None,
+):
+    """Periodically push run_dir to S3 in the background and once more on exit."""
+    if not enabled:
+        yield
+        return
+    if interval <= 0:
+        raise ValueError("s3_sync_interval must be positive")
+    target = Path(run_dir).resolve()
+    if push_fn is None:
+        cfg = load_config()
+        client = make_client(cfg)
+        sync_call = lambda path: push_run(client, cfg, path, workers=workers)
+    else:
+        sync_call = push_fn
+
+    sync_lock = asyncio.Lock()
+
+    async def _run_once(tag: str) -> None:
+        async with sync_lock:
+            try:
+                stats = await asyncio.to_thread(sync_call, target)
+                if isinstance(stats, dict) and stats.get("uploaded", 0) > 0:
+                    print(
+                        f"[s3-sync] {tag} {target.name}: uploaded={stats['uploaded']} "
+                        f"skipped={stats['skipped']} bytes={stats['bytes']}",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[s3-sync] warning ({tag}): {exc}", file=sys.stderr, flush=True)
+
+    async def _loop() -> None:
+        while True:
+            await asyncio.sleep(interval)
+            await _run_once("periodic")
+
+    task = asyncio.create_task(_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await _run_once("final")
 
 
 def _resolve_local_run_dir(run_arg: str, runs_root: Path) -> Path:

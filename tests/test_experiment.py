@@ -487,3 +487,33 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         save(manifest_path, manifest)
         with self.assertRaises(ValueError):
             Experiment(directory, role_runner=self.fake)
+
+    async def test_launch_with_s3_sync_pulls_missing_resume_and_wraps_with_sync(self):
+        import argparse
+        from contextlib import asynccontextmanager
+        from sql_evolution.experiment import launch
+
+        directory = self.root / 'remote-only-run'
+        pulled = []
+        synced = []
+
+        def fake_pull(run_dir):
+            pulled.append(Path(run_dir))
+            prepare(Path(run_dir), self.config(), self.data)
+            return {'downloaded': 1, 'skipped': 0, 'bytes': 10}
+
+        @asynccontextmanager
+        async def fake_periodic(run_dir, *, enabled=True, interval=300.0):
+            synced.append((Path(run_dir), enabled, interval))
+            yield
+
+        args = argparse.Namespace(
+            config=None, output_dir=None, resume=directory, upgrade_runner=False,
+            static_workers=None, dynamic_workers=None, service_url=None,
+            dry_run=True, langfuse=False, s3_sync=True, s3_sync_interval=45.0,
+        )
+        with patch('sql_evolution.s3.pull_if_missing', side_effect=fake_pull), \
+             patch('sql_evolution.s3.periodic_s3_sync', side_effect=fake_periodic):
+            await launch(args)
+        self.assertEqual(pulled, [directory.resolve()])
+        self.assertEqual(synced, [(directory.resolve(), False, 45.0)])

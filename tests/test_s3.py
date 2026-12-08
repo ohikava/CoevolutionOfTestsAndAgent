@@ -1,9 +1,10 @@
+import asyncio
 import hashlib
 from pathlib import Path
 import tempfile
 import unittest
 
-from sql_evolution.s3 import S3Config, list_runs, load_config, pull_run, push_run
+from sql_evolution.s3 import S3Config, list_runs, load_config, periodic_s3_sync, pull_run, push_run
 
 
 class FakePaginator:
@@ -156,6 +157,48 @@ class S3SyncTests(unittest.TestCase):
         client.objects["runs/alpha/sub/a.json"] = b"{}"
         client.objects["other/gamma/x.json"] = b"{}"
         self.assertEqual(list_runs(client, cfg), ["alpha", "beta"])
+
+
+class PeriodicS3SyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_periodic_sync_pushes_periodically_and_on_exit(self):
+        calls = []
+
+        def fake_push(run_dir):
+            calls.append(run_dir)
+            return {"uploaded": 1, "skipped": 0, "bytes": 10}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "demo"
+            run_dir.mkdir()
+            async with periodic_s3_sync(run_dir, enabled=True, interval=0.02, push_fn=fake_push):
+                await asyncio.sleep(0.07)
+            self.assertGreaterEqual(len(calls), 2)
+            self.assertTrue(all(c == run_dir.resolve() for c in calls))
+
+    async def test_periodic_sync_swallows_errors_and_still_runs_final_push(self):
+        attempts = []
+
+        def flaky_push(run_dir):
+            attempts.append(len(attempts) + 1)
+            if len(attempts) == 1:
+                raise OSError("temporary s3 outage")
+            return {"uploaded": 0, "skipped": 1, "bytes": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "demo"
+            run_dir.mkdir()
+            with self.assertRaises(RuntimeError):
+                async with periodic_s3_sync(run_dir, enabled=True, interval=0.02, push_fn=flaky_push):
+                    await asyncio.sleep(0.04)
+                    raise RuntimeError("experiment interrupted")
+            self.assertGreaterEqual(len(attempts), 2)
+
+    async def test_periodic_sync_disabled_is_noop(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            async with periodic_s3_sync(Path(tmp), enabled=False, interval=0.01, push_fn=lambda d: calls.append(d)):
+                await asyncio.sleep(0.03)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

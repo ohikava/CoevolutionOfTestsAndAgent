@@ -14,5 +14,8 @@
 - Выгрузить прогон (или все) в S3: `./run-experiment.sh s3-push runs/<name>` или `./run-experiment.sh s3-push --all`
 - Скачать прогон (или все) из S3: `./run-experiment.sh s3-pull <name>` или `./run-experiment.sh s3-pull --all`
 - Продолжить скачанный прогон на новой машине: `./run-experiment.sh resume runs/<name> --langfuse`
+- Автосинк во время эксперимента (`--s3-sync`, опционально `--s3-sync-interval 300`):
+  - Новый прогон с периодической выгрузкой в S3 и финальным `push` при завершении/прерывании: `./run-experiment.sh comparison --langfuse --s3-sync`
+  - Продолжение на другой машине одной командой (если папки нет локально — сама скачается из S3): `./run-experiment.sh resume runs/<name> --langfuse --s3-sync`
 
 Синк инкрементальный (по размеру и MD5/ETag), пропускает `*.lock` и пишет файлы атомарно. При `resume` на другой машине отсутствующие абсолютные пути `data_dir` и `execution_dir` автоматически перепривязываются к локальному репозиторию, а отличия окружения (`python`/`node`/`python_packages`) логируются предупреждением при сохранении строгой проверки `config_sha256`, `splits_sha256`, `planned_runs_sha256` и `gepa_version`.

@@ -30,6 +30,7 @@ def transient_error(error):
             'eai_again', 'fetch failed', 'connection reset', 'connection refused',
             'connect error', 'connection error', 'network error', 'network unavailable',
             'rate limit', 'too many requests', 'service unavailable', 'provider unavailable', 'provider failed', 'provider error',
+            'upstream error', 'stopped before completing',
             'internal server error', 'bad gateway', 'gateway timeout',
             'overloaded', 'temporary failure in name resolution',
         )

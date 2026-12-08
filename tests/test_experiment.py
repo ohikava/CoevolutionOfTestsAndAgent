@@ -340,7 +340,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     def test_retry_classification_avoids_permanent_and_solver_failures(self):
         from sql_evolution.retries import transient_error
-        for message in ('UND_ERR_CONNECT_TIMEOUT','HTTP 503','429 Too many requests','ECONNRESET'):
+        for message in ('UND_ERR_CONNECT_TIMEOUT','HTTP 503','429 Too many requests','ECONNRESET',
+                        'Upstream error from Relace: The model stopped before completing the response.'):
             self.assertTrue(transient_error(RuntimeError(message)))
         for message in ('Turn budget exhausted (12)','Invalid API key','HTTP 401 unauthorized','SQL syntax error','No such file'):
             self.assertFalse(transient_error(RuntimeError(message)))

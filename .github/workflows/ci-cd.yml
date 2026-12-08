@@ -87,7 +87,7 @@ jobs:
             exit 1
           fi
           out_dir="runs/ci-$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_SHA::7}"
-          args=(--config "$CONFIG_PATH" --langfuse --output-dir "$out_dir")
+          args=(--config "$CONFIG_PATH" --langfuse --s3-sync --output-dir "$out_dir")
           if [[ "$DRY_RUN" == "true" ]]; then
             args+=(--dry-run)
           fi

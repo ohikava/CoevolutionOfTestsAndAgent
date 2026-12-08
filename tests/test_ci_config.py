@@ -20,6 +20,7 @@ class CiConfigTests(unittest.TestCase):
         self.assertIn("qfex-vps", wf)
         self.assertIn("cancel-in-progress: false", wf)
         self.assertIn("--langfuse", wf)
+        self.assertIn("--s3-sync", wf)
         self.assertIn("configs/ci-experiment.toml", wf)
         self.assertIn("--exclude=.env", wf)
         self.assertIn("--exclude=data/", wf)

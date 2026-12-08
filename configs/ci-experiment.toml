@@ -10,4 +10,6 @@ max_metric_calls = 5000
 generated_per_iteration = 3
 max_concurrent_model_calls = 32
 max_parallel_pairs = 4
+static_workers = 16
+dynamic_workers = 16
 network_max_attempts = 5

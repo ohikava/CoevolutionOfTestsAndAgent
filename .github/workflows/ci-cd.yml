@@ -1,0 +1,96 @@
+name: CI/CD (qfex-vps)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      config:
+        description: "Experiment config path relative to repo root"
+        required: false
+        default: "configs/ci-experiment.toml"
+        type: string
+      dry_run:
+        description: "Prepare experiment without model calls (--dry-run)"
+        required: false
+        default: false
+        type: boolean
+      skip_experiment:
+        description: "Deploy and run tests only, skip experiment"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: qfex-vps-experiment
+  cancel-in-progress: false
+
+jobs:
+  deploy-test-experiment:
+    runs-on: [self-hosted, linux, x64, qfex-vps]
+    timeout-minutes: 720
+    env:
+      DEPLOY_DIR: /home/qfex-admin/coevolution
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure PATH
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/node/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+
+      - name: Sync code to deployment directory
+        run: |
+          mkdir -p "$DEPLOY_DIR"
+          rsync -a --delete \
+            --exclude=.git/ \
+            --exclude=.env \
+            --exclude=.env.* \
+            --exclude=data/ \
+            --exclude=runs/ \
+            --exclude=.venv/ \
+            --exclude=node_modules/ \
+            --exclude=.pi/runtime/ \
+            --exclude=.pytest_cache/ \
+            ./ "$DEPLOY_DIR/"
+
+      - name: Install Python and Node dependencies
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: |
+          uv sync --locked
+          npm ci
+
+      - name: Run unit tests
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: |
+          uv run --locked python -m unittest discover -s tests -v
+
+      - name: Run experiment with Langfuse
+        if: ${{ inputs.skip_experiment != true }}
+        working-directory: ${{ env.DEPLOY_DIR }}
+        env:
+          CONFIG_PATH: ${{ inputs.config || 'configs/ci-experiment.toml' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ ! -f .env ]]; then
+            echo "ERROR: Missing $DEPLOY_DIR/.env on qfex-vps" >&2
+            exit 1
+          fi
+          if [[ ! -d data/spider2 ]]; then
+            echo "ERROR: Missing $DEPLOY_DIR/data/spider2 on qfex-vps" >&2
+            exit 1
+          fi
+          if [[ ! -f "$CONFIG_PATH" ]]; then
+            echo "ERROR: Config file not found: $CONFIG_PATH" >&2
+            exit 1
+          fi
+          out_dir="runs/ci-$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_SHA::7}"
+          args=(--config "$CONFIG_PATH" --langfuse --output-dir "$out_dir")
+          if [[ "$DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
+          fi
+          echo "Starting experiment: ${args[*]}"
+          uv run --locked --env-file .env python -m sql_evolution.experiment "${args[@]}"

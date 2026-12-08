@@ -46,9 +46,8 @@ jobs:
         run: |
           mkdir -p "$DEPLOY_DIR"
           rsync -a --delete \
-            --exclude=.git/ \
             --exclude=.env \
-            --exclude=.env.* \
+            '--exclude=.env.*' \
             --exclude=data/ \
             --exclude=runs/ \
             --exclude=.venv/ \
@@ -60,13 +59,13 @@ jobs:
       - name: Install Python and Node dependencies
         working-directory: ${{ env.DEPLOY_DIR }}
         run: |
-          uv sync --locked
+          uv sync --frozen
           npm ci
 
       - name: Run unit tests
         working-directory: ${{ env.DEPLOY_DIR }}
         run: |
-          uv run --locked python -m unittest discover -s tests -v
+          uv run --frozen python -m unittest discover -s tests -v
 
       - name: Run experiment with Langfuse
         if: ${{ inputs.skip_experiment != true }}
@@ -93,4 +92,4 @@ jobs:
             args+=(--dry-run)
           fi
           echo "Starting experiment: ${args[*]}"
-          uv run --locked --env-file .env python -m sql_evolution.experiment "${args[@]}"
+          uv run --frozen --env-file .env python -m sql_evolution.experiment "${args[@]}"

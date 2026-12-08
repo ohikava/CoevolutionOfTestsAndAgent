@@ -30,6 +30,8 @@ def load_config(env: Mapping[str, str] | None = None) -> S3Config:
     source = os.environ if env is None else env
     bucket = (source.get("S3_BUCKET") or "").strip()
     endpoint = (source.get("S3_ENDPOINT") or "").strip() or None
+    if endpoint and not endpoint.startswith(("http://", "https://")):
+        endpoint = f"https://{endpoint}"
     region = (source.get("S3_REGION_CODE") or source.get("AWS_DEFAULT_REGION") or "").strip() or None
     access_id = (source.get("S3_ACCESS_ID") or source.get("S3_ACESS_ID") or "").strip()
     access_key = (source.get("S3_ACCESS_KEY") or "").strip()

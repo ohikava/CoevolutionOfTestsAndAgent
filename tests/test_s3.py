@@ -70,11 +70,13 @@ class S3SyncTests(unittest.TestCase):
 
         cfg2 = load_config({
             "S3_BUCKET": "b",
+            "S3_ENDPOINT": "s3.eu-central-2.idrivee2.com",
             "S3_ACCESS_ID": "id-exact",
             "S3_ACESS_ID": "id-typo",
             "S3_ACCESS_KEY": "secret",
         })
         self.assertEqual(cfg2.access_id, "id-exact")
+        self.assertEqual(cfg2.endpoint, "https://s3.eu-central-2.idrivee2.com")
         self.assertEqual(cfg2.prefix, "runs")
 
     def test_push_skips_lock_files_and_unchanged_etags_and_uploads_changed(self):

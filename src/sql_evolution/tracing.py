@@ -273,6 +273,7 @@ def export_experiments(root, client, *, max_runs=None):
     from langfuse import Evaluation
     from sql_evolution.datasets import read, save, digest
     from sql_evolution.evaluation import Evaluator
+    from sql_evolution.sql_server import DEFAULT_DATA
     if not (root/'state.json').exists() or not read(root/'state.json').get('training_frozen'):
         return 'pending'
     cfg = read(root/'config.json')
@@ -280,7 +281,9 @@ def export_experiments(root, client, *, max_runs=None):
                if not t.ack.exists() or read(t.ack).get('status') != 'delivered']
     if not targets:
         return 'delivered'
-    evaluator = (Evaluator(Path(read(root/'manifest.json')['data_dir']))
+    manifest_data = Path(read(root/'manifest.json')['data_dir'])
+    resolved_data = manifest_data if manifest_data.exists() else DEFAULT_DATA.resolve()
+    evaluator = (Evaluator(resolved_data)
                  if cfg['logging_mode'] == 'content' else None)
     splits = {s['seed']: s for s in read(root/'split.json')}
     data_by_seed = {}

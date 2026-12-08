@@ -7,12 +7,16 @@ Usage:
   ./run-experiment.sh pilot [runner options]
   ./run-experiment.sh comparison [runner options]
   ./run-experiment.sh resume RUN_DIR [runner options]
+  ./run-experiment.sh s3-ls
+  ./run-experiment.sh s3-push [RUN_DIR | --all] [--workers N]
+  ./run-experiment.sh s3-pull [RUN_NAME | --all] [--workers N]
 
 Use --output-dir DIR to name a new run, --dry-run to prepare it without model
 calls, or --langfuse to enable telemetry. Paths are relative to the repository.
 EOF
 }
 
+module="sql_evolution.experiment"
 case "${1:-}" in
     -h|--help)
         usage
@@ -30,6 +34,21 @@ case "${1:-}" in
         runner_args=(--resume "$2")
         shift 2
         ;;
+    s3-ls)
+        module="sql_evolution.s3"
+        runner_args=(ls)
+        shift
+        ;;
+    s3-push)
+        module="sql_evolution.s3"
+        runner_args=(push)
+        shift
+        ;;
+    s3-pull)
+        module="sql_evolution.s3"
+        runner_args=(pull)
+        shift
+        ;;
     *)
         usage >&2
         exit 2
@@ -42,4 +61,4 @@ uv_args=(run --locked)
 if [[ -f .env ]]; then
     uv_args+=(--env-file .env)
 fi
-exec uv "${uv_args[@]}" python -m sql_evolution.experiment "${runner_args[@]}" "$@"
+exec uv "${uv_args[@]}" python -m "$module" "${runner_args[@]}" "$@"

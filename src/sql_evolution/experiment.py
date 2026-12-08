@@ -366,7 +366,8 @@ class Experiment:
         self.root = Path(directory).resolve()
         self.cfg = read(self.root/'config.json')
         self.manifest = read(self.root/'manifest.json')
-        self.data_dir = Path(self.manifest['data_dir'])
+        manifest_data = Path(self.manifest['data_dir'])
+        self.data_dir = manifest_data if manifest_data.exists() else DEFAULT_DATA.resolve()
         self.role_runner = role_runner
         self.langfuse = langfuse
         self.state = read(self.root/'state.json')
@@ -386,15 +387,22 @@ class Experiment:
         expected = experiment_splits(select_tasks(self.data_dir, limit=None), self.cfg)
         if read(self.root/'split.json') != expected:
             raise ValueError('Split integrity mismatch')
-        if self.cfg['arms'] == GEPA_ARMS and (
-                digest(expected) != self.manifest['splits_sha256']
-                or digest(self.manifest['planned_runs']) != self.manifest['planned_runs_sha256']
-                or self.manifest['gepa_version'] != package_version('gepa')
-                or self.manifest['python'] != platform.python_version()
-                or self.manifest['node'] != node_version()
-                or self.manifest['python_packages'] != installed_packages()
-                or set(self.workers.values()) != {self.cfg['static_workers']}):
-            raise ValueError('GEPA runtime, split or worker settings differ from the manifest')
+        if self.cfg['arms'] == GEPA_ARMS:
+            if (digest(expected) != self.manifest['splits_sha256']
+                    or digest(self.manifest['planned_runs']) != self.manifest['planned_runs_sha256']
+                    or self.manifest['gepa_version'] != package_version('gepa')
+                    or set(self.workers.values()) != {self.cfg['static_workers']}):
+                raise ValueError('GEPA runtime, split or worker settings differ from the manifest')
+            env_diffs = []
+            if self.manifest['python'] != platform.python_version():
+                env_diffs.append(f"python {self.manifest['python']} -> {platform.python_version()}")
+            if self.manifest['node'] != node_version():
+                env_diffs.append(f"node {self.manifest['node']} -> {node_version()}")
+            if self.manifest['python_packages'] != installed_packages():
+                env_diffs.append('python_packages')
+            if env_diffs:
+                print(f"[resume] warning: runtime environment differs from manifest ({', '.join(env_diffs)})",
+                      file=sys.stderr, flush=True)
         if original := self.manifest.get('original_config_sha256'):
             if hashlib.sha256((self.root/'config.toml').read_bytes()).hexdigest() != original:
                 raise ValueError('Original GEPA configuration changed')
@@ -526,7 +534,12 @@ class Experiment:
         done = directory/'completed.json'
         if done.exists():
             value = read(done)
-            return value['result'], Path(value['execution_dir'])
+            exec_dir = Path(value['execution_dir'])
+            if not exec_dir.exists():
+                relocated = directory / exec_dir.name
+                if relocated.exists():
+                    exec_dir = relocated
+            return value['result'], exec_dir
         attempts = sorted(directory.glob('attempt-*'))
         if attempts:
             prior=attempts[-1]

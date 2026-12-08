@@ -447,3 +447,43 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             deliver_outbox(self.root,client)
             self.assertEqual(client.create_score.call_count,count)
         self.assertTrue(all(read(p)['name']!='correctness' for p in paths))
+
+    async def test_resume_relocates_missing_data_dir_and_execution_dir(self):
+        directory = self.root / 'portable-run'
+        prepare(directory, self.config(), self.data)
+        manifest_path = directory / 'manifest.json'
+        manifest = read(manifest_path)
+        manifest['data_dir'] = '/nonexistent/other-machine/data/spider2/spider2-lite'
+        save(manifest_path, manifest)
+        with patch('sql_evolution.experiment.DEFAULT_DATA', self.data):
+            exp = Experiment(directory, role_runner=self.fake)
+        self.assertEqual(exp.data_dir, self.data.resolve())
+        task_dir = directory / 'split-42/replicate-0/static/initial-train/local000'
+        attempt_dir = task_dir / 'attempt-0001'
+        attempt_dir.mkdir(parents=True)
+        save(task_dir / 'completed.json', {
+            'result': {'status': 'completed', 'answer': 'SELECT 1'},
+            'execution_dir': '/nonexistent/other-machine/runs/portable-run/split-42/replicate-0/static/initial-train/local000/attempt-0001',
+        })
+        result, resolved = await exp._execute_attempt('agent', 'msg', task_dir, metadata={})
+        self.assertEqual(result['answer'], 'SELECT 1')
+        self.assertEqual(resolved, attempt_dir)
+
+    def test_gepa_resume_warns_instead_of_failing_on_env_mismatch(self):
+        from sql_evolution.experiment import GEPA_DEFAULTS
+        directory = self.root / 'gepa-portable'
+        cfg = {**DEFAULTS, **GEPA_DEFAULTS, 'arms': ['gepa', 'gepa_dynamic'], 'replicates': 1, 'max_iterations': 1}
+        prepare(directory, cfg, self.data)
+        manifest_path = directory / 'manifest.json'
+        manifest = read(manifest_path)
+        manifest['python'] = '3.11.0-other-os'
+        manifest['node'] = 'v18.0.0'
+        manifest['python_packages'] = {'gepa': '0.1.4'}
+        save(manifest_path, manifest)
+        exp = Experiment(directory, role_runner=self.fake)
+        self.assertEqual(exp.root, directory.resolve())
+        # Strict integrity checks still fail if gepa_version mismatches
+        manifest['gepa_version'] = '0.0.0-mismatch'
+        save(manifest_path, manifest)
+        with self.assertRaises(ValueError):
+            Experiment(directory, role_runner=self.fake)

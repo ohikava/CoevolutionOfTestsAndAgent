@@ -8,6 +8,7 @@ from functools import wraps
 from itertools import groupby
 import json
 import random
+import re
 import threading
 
 from gepa import optimize
@@ -38,12 +39,38 @@ def candidate_texts(version, mode):
             **{f'tool_{name}': version['tool_descriptions'][name] for name in sorted(TOOL_DESCRIPTIONS)}}
 
 
+def _normalize_skill_slug(name):
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_ -]{0,63}', name.strip()):
+        raise ValueError('Skill names must be lowercase slugs')
+    slug = re.sub(r'[_ -]+', '-', name.strip().lower()).rstrip('-')
+    if not re.fullmatch(r'[a-z][a-z0-9-]{0,63}', slug):
+        raise ValueError('Skill names must be lowercase slugs')
+    return slug
+
+
+def _normalized_version(version):
+    return {
+        'prompt': version['prompt'].strip(),
+        'skills': {k: v.strip() for k, v in version['skills'].items()},
+        'tool_descriptions': {k: v.strip() for k, v in version['tool_descriptions'].items()},
+    }
+
+
 def decode_candidate(candidate, base, mode):
     if candidate.keys() != candidate_texts(base, mode).keys():
         raise ValueError('Unexpected GEPA components')
     if mode == 'prompt':
         return validate_version({**base, 'prompt': candidate['prompt']})
-    skills = json.loads(candidate['skills'])
+    raw_skills = json.loads(candidate['skills'])
+    if isinstance(raw_skills, dict):
+        skills = {}
+        for name, content in raw_skills.items():
+            slug = _normalize_skill_slug(name)
+            if slug in skills:
+                raise ValueError(f'Duplicate skill slug after normalization: {slug}')
+            skills[slug] = content
+    else:
+        skills = raw_skills
     return validate_version({'prompt': candidate['prompt'], 'skills': skills,
                              'tool_descriptions': {name: candidate[f'tool_{name}'] for name in TOOL_DESCRIPTIONS}})
 
@@ -247,6 +274,12 @@ class GEPAAdapter:
             self.stage(directory, identity, lambda: [])
             outputs = [{'instance_id': i, 'status': 'invalid_artifact', 'score': 0, 'error': str(exc)} for i in batch]
             return EvaluationBatch(outputs, [0.0] * len(batch), num_metric_calls=len(batch))
+        if phase == 'train_candidate' and digest(_normalized_version(version)) == self.journal.get('parent_normalized_sha256'):
+            self.journal['no_op_mutation'] = True
+            identity['no_op_mutation'] = True
+            self.stage(directory, identity, lambda: [])
+            outputs = [{'instance_id': i, 'status': 'no_op_mutation', 'score': 0} for i in batch]
+            return EvaluationBatch(outputs, [0.0] * len(batch), num_metric_calls=len(batch))
         dataset = subset(source, ids)
 
         def batch_action():
@@ -271,6 +304,7 @@ class GEPAAdapter:
         if phase == 'train_parent':
             self.journal['parent_batch'] = list(batch)
             self.journal['parent_scores'] = [r['score'] for r in outputs]
+            self.journal['parent_normalized_sha256'] = digest(_normalized_version(version))
             self.parent_observations = observations
         elif phase == 'train_candidate':
             self.journal['candidate_scores'] = [r['score'] for r in outputs]

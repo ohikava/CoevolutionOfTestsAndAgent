@@ -515,3 +515,41 @@ class GEPAExperimentTests(unittest.TestCase):
         with patch('sql_evolution.experiment.fingerprint', return_value=changed):
             upgrade_runner(root)
         self.assertEqual(resume_fingerprint(root, manifest)[target], 'upgraded-hash')
+
+    def test_decode_candidate_normalizes_skill_slugs(self):
+        from sql_evolution.experiment import ROOT
+        from sql_evolution.gepa_experiment import candidate_texts, decode_candidate
+        from sql_evolution.artifacts import current_version
+        base = current_version(ROOT)
+        cand = candidate_texts(base, 'full')
+        cand['skills'] = json.dumps({
+            'Date_Parsing': 'Use DATE() for dates.',
+            'haversine_distance': 'Compute great-circle distance.',
+            'window functions': 'Prefer ROW_NUMBER().',
+        })
+        decoded = decode_candidate(cand, base, 'full')
+        self.assertEqual(set(decoded['skills']), {'date-parsing', 'haversine-distance', 'window-functions'})
+
+    def test_no_op_mutation_is_rejected_without_accepting_or_running_valset(self):
+        root, _, calls, _, experiment = self.fixture()('training_only = true\n')
+        runner = experiment()
+        original_provider = runner.role_runner
+
+        async def no_op_reflection(role, message, *, run_dir, **kwargs):
+            if role == 'reflection':
+                run_dir.mkdir(parents=True)
+                # Return the exact unchanged base prompt -> no-op mutation.
+                return {'status': 'completed', 'answer': f"```\n{runner.base['prompt']}\n```",
+                        'usage': {'cost': {'total': .001}}}
+            return await original_provider(role, message, run_dir=run_dir, **kwargs)
+
+        runner.role_runner = no_op_reflection
+        asyncio.run(runner.run())
+        for arm in ('gepa', 'gepa_dynamic'):
+            arm_dir = root/'split-42/replicate-0'/arm
+            self.assertEqual(list((arm_dir/'accepted').glob('*.json')), [])
+            # Only baseline valset (iteration 0) should run; no extra valsets for no-op mutations.
+            val_iters = {m['iteration'] for m, _ in calls if m['arm'] == arm and m['phase'] == 'gepa_valset'}
+            self.assertEqual(val_iters, {0})
+            r1 = read(arm_dir/'rounds/0001.json')
+            self.assertTrue(r1.get('no_op_mutation'))

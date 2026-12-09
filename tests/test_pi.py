@@ -70,6 +70,14 @@ class PiTests(unittest.IsolatedAsyncioTestCase):
             result = await self.execute(directory, timeout=None)
             self.assertEqual(result["status"], "completed")
 
+    async def test_profiles_enable_turn_level_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory) / "generator"
+            prepare("generator", run_dir)
+            settings = json.loads((run_dir / "pi-agent" / "settings.json").read_text())
+            self.assertTrue(settings["retry"]["enabled"])
+            self.assertGreaterEqual(settings["retry"]["maxRetries"], 3)
+
     async def test_profiles_disable_implicit_context_and_tools(self):
         with tempfile.TemporaryDirectory() as directory:
             for role in ("agent", "optimizer", "generator"):

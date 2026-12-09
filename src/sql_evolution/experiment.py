@@ -207,7 +207,7 @@ def fingerprint(data_dir):
 # Explicit upgrades cover orchestration and optimizer completion handling.
 # Model instructions, solver SQL tooling, evaluators, data and frozen cache identities stay strict.
 RUNNER_UPGRADE_FILES = {str((ROOT/'src/sql_evolution'/name).resolve()) for name in
-                        ('experiment.py', 'batch.py', 'progress.py', 'retries.py', 'pi.py')}
+                        ('experiment.py', 'gepa_experiment.py', 'batch.py', 'progress.py', 'retries.py', 'pi.py')}
 RUNNER_UPGRADE_FILES.add(str((ROOT/'.pi/optimizer-tools.mjs').resolve()))
 RUNNER_UPGRADE_FILES.add(str((ROOT/'.pi/generator-tools.mjs').resolve()))
 RUNNER_UPGRADE_FILES.add(str((ROOT/'src/sql_evolution/reporting.py').resolve()))
@@ -235,8 +235,6 @@ def resume_fingerprint(directory, manifest):
 def upgrade_runner(directory):
     """Explicit, audited upgrade of orchestration only; never rewrite the manifest."""
     manifest = read(directory/'manifest.json')
-    if 'gepa_version' in manifest:
-        raise ValueError('GEPA resume requires the original runner and library versions')
     expected = resume_fingerprint(directory, manifest)
     current = fingerprint(Path(manifest['data_dir']))
     changed = {p for p in set(expected) | set(current) if expected.get(p) != current.get(p)}

@@ -81,7 +81,7 @@ def prepare(role: str, run_dir: Path, *, sql_context: dict | None = None,
     agent_dir.mkdir()
     (agent_dir / "settings.json").write_text(json.dumps({
         "compaction": {"enabled": False},
-        "retry": {"enabled": False},
+        "retry": {"enabled": True, "maxRetries": 5, "baseDelayMs": 2000},
         "cacheWarming": "off",
     }))
     env = os.environ.copy()

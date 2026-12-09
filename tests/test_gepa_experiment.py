@@ -461,3 +461,57 @@ class GEPAExperimentTests(unittest.TestCase):
             self.assertCountEqual(attempts, ['reflection', 'reflection', 'generator'])
 
         asyncio.run(exercise())
+
+    def test_unchanged_agent_version_reuses_cached_task_evaluations(self):
+        root, split, calls, _, experiment = self.fixture()('training_only = true\n')
+        runner = experiment()
+        original_provider = runner.role_runner
+
+        async def always_perfect(role, message, *, run_dir, agent_version=None, **kwargs):
+            if role == 'agent':
+                # Always return the correct SQL so every round stays on the base version.
+                agent_version = {**agent_version, 'prompt': 'IMPROVED'}
+            return await original_provider(role, message, run_dir=run_dir, agent_version=agent_version, **kwargs)
+
+        runner.role_runner = always_perfect
+        asyncio.run(runner.run())
+        for arm in ('gepa', 'gepa_dynamic'):
+            train_calls = [(m['agent_version'], m['task_id']) for m, _ in calls
+                           if m['arm'] == arm and m['phase'] == 'gepa_train_parent']
+            # Each (agent_version, task_id) must be evaluated at most once across all 3 rounds.
+            self.assertEqual(len(train_calls), len(set(train_calls)),
+                             f'Duplicate model calls for unchanged version in {arm}: {train_calls}')
+
+    def test_cache_runs_only_new_tasks_for_same_version_and_reruns_on_version_change(self):
+        root, split, calls, _, experiment = self.fixture()('training_only = true\n')
+        asyncio.run(experiment().run())
+        dyn = root/'split-42/replicate-0/gepa_dynamic'
+        admitted, = (dyn/'admissions').glob('*/admission.json')
+        syn = read(admitted)['admitted'][0]['task']['instance_id']
+        # In round 1 train_candidate evaluated the accepted version on initial train tasks.
+        r1_cand = [m for m, _ in calls if m['arm'] == 'gepa_dynamic'
+                   and m['phase'] == 'gepa_train_candidate' and m['iteration'] == 1]
+        self.assertEqual(len(r1_cand), len(split['train_initial']))
+        accepted_version = r1_cand[0]['agent_version']
+        # In round 2 train_parent uses the same accepted version plus the newly admitted task:
+        # only the new synthetic task should trigger a model call.
+        r2_parent = [m for m, _ in calls if m['arm'] == 'gepa_dynamic'
+                     and m['phase'] == 'gepa_train_parent' and m['iteration'] == 2]
+        self.assertEqual([m['task_id'] for m in r2_parent], [syn])
+        self.assertEqual(r2_parent[0]['agent_version'], accepted_version)
+        # Every (agent_version, task_id) across all training evaluations is executed at most once,
+        # while a changed agent_version evaluates fresh.
+        all_dyn_train = [(m['agent_version'], m['task_id']) for m, _ in calls
+                         if m['arm'] == 'gepa_dynamic' and m['phase'] in ('gepa_train_parent', 'gepa_train_candidate')]
+        self.assertEqual(len(all_dyn_train), len(set(all_dyn_train)))
+        self.assertGreaterEqual(len({v for v, _ in all_dyn_train}), 2)
+
+    def test_gepa_upgrade_runner_allows_orchestration_updates_on_resume(self):
+        from sql_evolution.experiment import ROOT, fingerprint, resume_fingerprint, upgrade_runner
+        root, _, _, _, _ = self.fixture()('training_only = true\n')
+        manifest = read(root/'manifest.json')
+        target = str((ROOT/'src/sql_evolution/gepa_experiment.py').resolve())
+        changed = {**fingerprint(Path(manifest['data_dir'])), target: 'upgraded-hash'}
+        with patch('sql_evolution.experiment.fingerprint', return_value=changed):
+            upgrade_runner(root)
+        self.assertEqual(resume_fingerprint(root, manifest)[target], 'upgraded-hash')

@@ -136,7 +136,50 @@ class GEPAAdapter:
         self.stop_reason = None
         self.state_path = root/'engine/gepa_state.bin'
         self.engine_metric_calls = 0
+        self.eval_cache = {}
+        self._load_eval_cache()
         persist_snapshot(root/'train-snapshots', self.train)
+
+    def _load_eval_cache(self):
+        ops = self.root/'operations'
+        if not ops.exists():
+            return
+        for manifest_path in sorted(ops.glob('*/*/batch/manifest.json')):
+            try:
+                v_hash = read(manifest_path).get('agent_version_sha256')
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not v_hash:
+                continue
+            batch_dir = manifest_path.parent
+            for task_dir in sorted(batch_dir.iterdir()):
+                if not task_dir.is_dir():
+                    continue
+                eval_path = task_dir/'evaluation.json'
+                if (task_dir/'cache-key.json').exists() and eval_path.exists():
+                    try:
+                        if read(eval_path).get('score') in (0, 1):
+                            self.eval_cache[(v_hash, task_dir.name)] = task_dir
+                    except (OSError, json.JSONDecodeError):
+                        continue
+
+    def _task_cache(self, version, ids):
+        v_hash = version_hash(version)
+        cached = {}
+        for task_id in ids:
+            task_dir = self.eval_cache.get((v_hash, task_id))
+            if task_dir is not None and (task_dir/'cache-key.json').exists() and (task_dir/'evaluation.json').exists():
+                cached[task_id] = task_dir
+        return cached or None
+
+    def _record_task_cache(self, version, batch_dir, ids):
+        v_hash = version_hash(version)
+        for task_id in ids:
+            task_dir = batch_dir/task_id
+            eval_path = task_dir/'evaluation.json'
+            if (task_dir/'cache-key.json').exists() and eval_path.exists():
+                if read(eval_path).get('score') in (0, 1):
+                    self.eval_cache[(v_hash, task_id)] = task_dir
 
     def check(self):
         if self.error is not None:
@@ -208,13 +251,15 @@ class GEPAAdapter:
 
         def batch_action():
             records, score = self.call(self.experiment.batch, dataset, version, directory/'batch',
-                                       {**self.meta, 'iteration': self.round, 'phase': 'gepa_' + phase})
+                                       {**self.meta, 'iteration': self.round, 'phase': 'gepa_' + phase},
+                                       cached=self._task_cache(version, ids))
             if (not score['valid'] or {r['instance_id'] for r in records} != set(ids)
                     or len(records) != len(ids) or any(r['score'] not in (0, 1) for r in records)):
                 raise RuntimeError('GEPA batch did not return complete scores')
             return records
 
         result = self.stage(directory, identity, batch_action)
+        self._record_task_cache(version, directory/'batch', ids)
         records = {r['instance_id']: r for r in result['result']}
         outputs = [records[i] for i in batch]
         cases = None

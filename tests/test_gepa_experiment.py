@@ -288,7 +288,8 @@ class GEPAExperimentTests(unittest.TestCase):
 
 
     def check_resume(self, crash):
-        root, split, calls, injected, experiment = self.fixture()()
+        extra = 'failure_policy = "strict"\n' if crash == 'provider' else ''
+        root, split, calls, injected, experiment = self.fixture()(extra)
         dynamic = root/'split-42/replicate-0/gepa_dynamic'
         with ExitStack() as stack:
             if crash == 'before_admission':

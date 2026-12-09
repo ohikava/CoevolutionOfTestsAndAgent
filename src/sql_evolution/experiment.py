@@ -115,7 +115,7 @@ def experiment_splits(tasks, cfg):
 def configuration(path):
     supplied = tomllib.loads(Path(path).read_text())
     is_gepa = supplied.get('arms') == GEPA_ARMS
-    defaults = {**DEFAULTS, **GEPA_DEFAULTS, **GEPA_SEARCH, 'failure_policy': 'strict'} if is_gepa else DEFAULTS
+    defaults = {**DEFAULTS, **GEPA_DEFAULTS, **GEPA_SEARCH} if is_gepa else DEFAULTS
     unknown = set(supplied) - {'dataset_percentages', 'data_dir'} - set(defaults)
     if not is_gepa:
         unknown.discard('challenge_solved_train')
@@ -142,7 +142,6 @@ def configuration(path):
                 or type(cfg['training_only']) is not bool
                 or cfg['static_workers'] != cfg['dynamic_workers']
                 or cfg['min_stable_checkpoints'] < 3
-                or cfg['failure_policy'] != 'strict'
                 or any(cfg[k] != v for k, v in GEPA_SEARCH.items())):
             raise ValueError('Invalid GEPA comparison settings')
         for k in ('reflection_minibatch_size', 'max_metric_calls', 'max_concurrent_model_calls', 'max_parallel_pairs'):

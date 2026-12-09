@@ -159,6 +159,53 @@ class TelemetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.resource_spans[0].scope_spans[0].spans[0].trace_id.hex(),trace_id)
         self.assertEqual(read(next((self.root/'span-outbox').glob('*.json')))['status'],'delivered')
 
+    def test_multi_trace_span_batch_verifies_each_trace_id_individually(self):
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        provider = TracerProvider(shutdown_on_exit=False)
+        provider.add_span_processor(BatchSpanProcessor(LocalSpanExporter(self.root/'span-outbox'),
+                                                       schedule_delay_millis=60_000, max_export_batch_size=10))
+        tracer = provider.get_tracer('test')
+        trace_ids = []
+        for i in range(2):
+            with tracer.start_as_current_span(f'span-{i}') as span:
+                trace_ids.append(f'{span.get_span_context().trace_id:032x}')
+        provider.shutdown()
+        self.assertEqual(len(list((self.root/'span-outbox').glob('*.pb'))), 1)
+        known = set(trace_ids)
+        client = MagicMock()
+        client.api.observations.get_many.side_effect = lambda **args: SimpleNamespace(
+            data=[SimpleNamespace(trace_id=args['trace_id'])] if args.get('trace_id') in known else [], meta=None)
+        response = SimpleNamespace(content=b'', raise_for_status=lambda: None)
+        post = MagicMock(return_value=response)
+        env = {'LANGFUSE_BASE_URL': 'http://langfuse.invalid', 'LANGFUSE_PUBLIC_KEY': 'public', 'LANGFUSE_SECRET_KEY': 'secret'}
+        with patch.dict(os.environ, env):
+            self.assertEqual(deliver_spans(self.root, client, post=post), 0)
+        self.assertEqual(read(next((self.root/'span-outbox').glob('*.json')))['status'], 'delivered')
+
+    def test_stuck_accepted_batches_do_not_starve_pending_batches(self):
+        t1, _ = self.spans()
+        t2, _ = self.spans()
+        files = sorted((self.root/'span-outbox').glob('*.pb'))
+        self.assertEqual(len(files), 2)
+        first, second = files
+        # Determine which trace_id belongs to which file.
+        req1 = ExportTraceServiceRequest()
+        req1.ParseFromString(first.read_bytes())
+        stuck_tid = req1.resource_spans[0].scope_spans[0].spans[0].trace_id.hex()
+        good_tid = t2 if stuck_tid == t1 else t1
+        client = MagicMock()
+        client.api.observations.get_many.side_effect = lambda **args: SimpleNamespace(
+            data=[SimpleNamespace(trace_id=good_tid)] if args.get('trace_id') == good_tid else [], meta=None)
+        response = SimpleNamespace(content=b'', raise_for_status=lambda: None)
+        post = MagicMock(return_value=response)
+        env = {'LANGFUSE_BASE_URL': 'http://langfuse.invalid', 'LANGFUSE_PUBLIC_KEY': 'public', 'LANGFUSE_SECRET_KEY': 'secret'}
+        with patch.dict(os.environ, env):
+            # First poll processes `first` (stays accepted/pending).
+            self.assertEqual(deliver_spans(self.root, client, max_files=1, post=post), 2)
+            # Second poll must advance to `second` and deliver it instead of repeating `first`.
+            self.assertEqual(deliver_spans(self.root, client, max_files=1, post=post), 1)
+        self.assertEqual(read(second.with_suffix('.json'))['status'], 'delivered')
+
     def test_start_sender_detaches_without_model_credentials_or_wait(self):
         with patch.dict(os.environ,{'OPENROUTER_API_KEY':'must-not-reach-sender'}),patch('sql_evolution.telemetry.subprocess.Popen') as create:
             create.return_value.pid=123

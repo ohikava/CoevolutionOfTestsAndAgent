@@ -85,13 +85,20 @@ def deliver_spans(root, client, *, max_files=20, post=None):
     """Upload native OTLP batches, then verify visibility before acknowledging files."""
     import httpx
     post = post or httpx.post
-    pending = 0
-    processed = 0
-    for path in sorted((root/'span-outbox').glob('*.pb')):
+    outbox = root/'span-outbox'
+    if not outbox.exists():
+        return 0
+    candidates = []
+    for path in sorted(outbox.glob('*.pb')):
         ack_path = path.with_suffix('.json')
         ack = read(ack_path) if ack_path.exists() else {'status':'pending'}
         if ack['status'] == 'delivered':
             continue
+        candidates.append((ack.get('checked_at', 0), path.name, path, ack_path, ack))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    pending = 0
+    processed = 0
+    for _, _, path, ack_path, ack in candidates:
         if processed >= max_files:
             pending += 1
             continue
@@ -127,26 +134,26 @@ def deliver_spans(root, client, *, max_files=20, post=None):
                         raise RuntimeError(f'OTLP receiver rejected {rejected} spans')
                 ack.update(status='accepted',accepted_at=time.time(),trace_ids=trace_ids)
                 save(ack_path,ack)
-            # One paginated query for the batch's trace IDs, rather than one per span.
-            found = set()
-            cursor = None
-            while trace_ids:
-                args = {'trace_id':','.join(trace_ids),'limit':100}
-                if cursor:
-                    args['cursor'] = cursor
-                observations = client.api.observations.get_many(**args)
-                found.update(observation.trace_id for observation in observations.data)
-                cursor = getattr(getattr(observations,'meta',None),'cursor',None)
-                if set(trace_ids) <= found or not cursor:
-                    break
-            if set(trace_ids) <= found:
+            # Langfuse observations API filters by a single trace_id per request.
+            verified = set(ack.get('verified_trace_ids', []))
+            for trace_id in trace_ids:
+                if trace_id in verified:
+                    continue
+                observations = client.api.observations.get_many(trace_id=trace_id, limit=1)
+                if any(getattr(observation, 'trace_id', None) == trace_id for observation in observations.data):
+                    verified.add(trace_id)
+            if set(trace_ids) <= verified:
                 ack.update(status='delivered',delivered_at=time.time())
+                ack.pop('verified_trace_ids',None)
                 ack.pop('error',None)
             else:
+                if verified:
+                    ack['verified_trace_ids'] = sorted(verified)
                 pending += 1
         except Exception as exc:
             pending += 1
             ack['error'] = str(exc)
+        ack['checked_at'] = time.time()
         save(ack_path,ack)
     return pending
 

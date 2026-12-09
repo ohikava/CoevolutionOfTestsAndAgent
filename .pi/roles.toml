@@ -2,7 +2,6 @@
 provider = "openrouter"
 model = "deepseek/deepseek-v4-flash"
 thinking = "off"
-timeout_seconds = 600
 
 [roles.agent]
 prompt = "prompts/agent.md"

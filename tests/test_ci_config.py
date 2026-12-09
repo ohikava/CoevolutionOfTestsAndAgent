@@ -12,6 +12,7 @@ class CiConfigTests(unittest.TestCase):
         self.assertTrue(cfg_path.is_file(), f"Missing {cfg_path}")
         cfg = configuration(cfg_path)
         self.assertEqual(cfg["arms"], ["gepa", "gepa_dynamic"])
+        self.assertEqual(cfg["failure_policy"], "continue")
 
     def test_ci_workflow_targets_qfex_vps_with_safe_sync_and_langfuse(self):
         wf_path = ROOT / ".github" / "workflows" / "ci-cd.yml"

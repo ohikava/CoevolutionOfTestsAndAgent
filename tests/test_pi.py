@@ -63,6 +63,13 @@ class PiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TimeoutError):
                 await self.execute(directory, delay=30, timeout=0.1)
 
+    async def test_roles_have_no_default_timeout_and_execute_accepts_none(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, manifest = prepare("agent", Path(directory) / "agent")
+            self.assertNotIn("timeout_seconds", manifest["runtime"])
+            result = await self.execute(directory, timeout=None)
+            self.assertEqual(result["status"], "completed")
+
     async def test_profiles_disable_implicit_context_and_tools(self):
         with tempfile.TemporaryDirectory() as directory:
             for role in ("agent", "optimizer", "generator"):

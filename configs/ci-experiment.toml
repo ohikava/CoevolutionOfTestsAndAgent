@@ -13,3 +13,4 @@ max_parallel_pairs = 4
 static_workers = 16
 dynamic_workers = 16
 network_max_attempts = 5
+failure_policy = "continue"

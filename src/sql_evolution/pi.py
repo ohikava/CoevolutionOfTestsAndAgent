@@ -177,7 +177,7 @@ async def run_role(role: str, message: str | None = None, *,
         with tracing_client(enabled=langfuse) as client:
             if client is None:
                 result.update(await _execute(command, env, run_dir, message, check,
-                                             manifest["runtime"]["timeout_seconds"], **execution_limits))
+                                             manifest["runtime"].get("timeout_seconds"), **execution_limits))
             else:
                 with propagate_attributes(session_id=session_id.get() or run_dir.parent.name,
                                           tags=["sql-evolution", role],
@@ -189,7 +189,7 @@ async def run_role(role: str, message: str | None = None, *,
                         observations = PiObservations(client, manifest["runtime"]["model"])
                         try:
                             result.update(await _execute(command, env, run_dir, message, check,
-                                manifest["runtime"]["timeout_seconds"], on_event=observations,
+                                manifest["runtime"].get("timeout_seconds"), on_event=observations,
                                 **execution_limits))
                         except BaseException as exc:
                             result.update(status="error", error=str(exc) or type(exc).__name__)
@@ -244,7 +244,7 @@ def _recover_usage(run_dir: Path, result: dict) -> None:
 
 
 async def _execute(command: list[str], env: dict[str, str], run_dir: Path,
-                   message: str | None, check: bool, timeout: float,
+                   message: str | None, check: bool, timeout: float | None = None,
                    *, max_turns: int = 100, on_event=None) -> dict:
     if not check:
         (run_dir / "input.txt").write_text(message)

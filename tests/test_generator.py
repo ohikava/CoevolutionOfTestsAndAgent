@@ -388,3 +388,55 @@ console.log(JSON.stringify({available,schema,probe,saved}));
         self.assertEqual(set(tasks[0]), {'instance_id', 'db', 'question'})
         self.assertNotIn('reference_sql', json.dumps(tasks))
         self.assertTrue((self.root / 'gen/references.json').exists())
+
+    async def test_cross_database_generation_allows_any_allowed_train_database(self):
+        # Create a second allowed development database alongside `demo`.
+        other_path = self.data / 'resource/databases/other.sqlite'
+        with sqlite3.connect(other_path) as conn:
+            conn.execute('CREATE TABLE items (category TEXT, amount INTEGER)')
+            conn.executemany('INSERT INTO items VALUES (?, ?)', [('x', 1), ('x', 2), ('y', 3)])
+        with (self.data / 'spider2-lite.jsonl').open('a') as f:
+            f.write(json.dumps({'instance_id': 'local002', 'db': 'other', 'question': 'Other db question'}) + '\n')
+        import hashlib
+        with other_path.open('rb') as stream:
+            other_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+        context = {**self.context, 'databases': ['demo', 'other'],
+                   'database_sha256': {**self.context['database_sha256'], 'other': other_sha}}
+        cross_case = {**self.case, 'db': 'other', 'parent_failure_ids': ['local001']}
+        service = DatabaseService(self.data)
+        validated = validate_candidates([cross_case], context, service)
+        self.assertEqual(validated[0]['db'], 'other')
+        self.assertEqual(validated[0]['validation_status'], 'pending_semantic_review')
+        with self.assertRaises(ValueError):
+            validate_candidates([{**cross_case, 'db': 'forbidden'}], context, service)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), partial(Handler, service=service))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        ext_dir = self.root / 'cross-ext'
+        ext_dir.mkdir()
+        (ext_dir / 'generator-context.json').write_text(json.dumps({**context, 'url': f'http://127.0.0.1:{server.server_port}'}))
+        (ext_dir / 'input-case.json').write_text(json.dumps(cross_case))
+        script = r'''
+import {readFileSync} from 'node:fs';
+const {default: extension} = await import(process.argv[1]);
+const tools = new Map(); let active = [];
+extension({registerTool: t => tools.set(t.name,t), setActiveTools: n => {active=n;},
+  getActiveTools: () => active, on: (e,f) => {if(e==='session_start') f();}});
+const call = (n,a) => tools.get(n).execute('id',a);
+const c = JSON.parse(readFileSync('input-case.json','utf8'));
+const badDb = await call('add_case', {...c, db: 'forbidden'});
+const ok = await call('add_case', c);
+console.log(JSON.stringify({badDb, ok}));
+'''
+        process = await asyncio.create_subprocess_exec(
+            str(ROOT / 'node_modules/node/bin/node'), '--input-type=module', '-e', script,
+            str(ROOT / '.pi/generator-tools.mjs'), cwd=ext_dir,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = await process.communicate()
+        self.assertEqual(process.returncode, 0, stderr.decode())
+        out = json.loads(stdout.decode())
+        self.assertTrue(out['badDb'].get('isError'))
+        self.assertFalse(out['ok'].get('isError'))

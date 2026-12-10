@@ -207,7 +207,7 @@ def fingerprint(data_dir):
 # Explicit upgrades cover orchestration and optimizer completion handling.
 # Model instructions, solver SQL tooling, evaluators, data and frozen cache identities stay strict.
 RUNNER_UPGRADE_FILES = {str((ROOT/'src/sql_evolution'/name).resolve()) for name in
-                        ('experiment.py', 'gepa_experiment.py', 'batch.py', 'progress.py', 'retries.py', 'pi.py')}
+                        ('experiment.py', 'gepa_experiment.py', 'generator.py', 'batch.py', 'progress.py', 'retries.py', 'pi.py')}
 RUNNER_UPGRADE_FILES.add(str((ROOT/'.pi/optimizer-tools.mjs').resolve()))
 RUNNER_UPGRADE_FILES.add(str((ROOT/'.pi/generator-tools.mjs').resolve()))
 RUNNER_UPGRADE_FILES.add(str((ROOT/'src/sql_evolution/reporting.py').resolve()))

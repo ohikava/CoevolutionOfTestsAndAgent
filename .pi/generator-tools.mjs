@@ -123,8 +123,11 @@ export default function (pi) {
         if (typeof value === "string" && !value.trim()) throw new Error("Empty text");
       }
       if (!args.parent_failure_ids.length || new Set(args.parent_failure_ids).size !== args.parent_failure_ids.length
-          || args.parent_failure_ids.some(id => !context.cases.some(c => c.instance_id === id && c.db === args.db && c.evaluation.score === 0))) {
-        throw new Error("Parent IDs must be development failures on this database");
+          || args.parent_failure_ids.some(id => !context.cases.some(c => c.instance_id === id && c.evaluation.score === 0))) {
+        throw new Error("Parent IDs must be development failures");
+      }
+      if (!context.databases.includes(args.db)) {
+        throw new Error("Database is not in the allowed development databases");
       }
       const key = normalize(args.question);
       if (seen.has(key)) throw new Error("Duplicate development question");

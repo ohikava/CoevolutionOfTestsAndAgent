@@ -108,8 +108,8 @@ def validate_candidates(candidates: list[dict], context: dict, service: Database
         if (not isinstance(parents, list) or not parents or any(not isinstance(i, str) for i in parents)
                 or len(set(parents)) != len(parents) or not set(parents) <= failures.keys()):
             raise ValueError("Unknown parent development failure")
-        if case["db"] not in context["databases"] or any(failures[i]["db"] != case["db"] for i in parents):
-            raise ValueError("Candidate must use its parent failure database")
+        if case["db"] not in context["databases"]:
+            raise ValueError("Candidate database is not in the allowed development databases")
         if "range_check" not in case:
             require_no_range(case["reference_sql"], service.range_schema(case["db"]))
         if case["difficulty"] not in ("easy", "medium", "hard"):
